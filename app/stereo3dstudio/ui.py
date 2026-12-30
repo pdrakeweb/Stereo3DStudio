@@ -106,7 +106,7 @@ class Gauge(QProgressBar):
     def __init__(self):
         super().__init__()
         self.setTextVisible(False)
-        self.setMinimumSize(190, 118)
+        self.setMinimumSize(190, 76)   # paint scales to height; a taller floor steals queue height
         self.setStyleSheet("QProgressBar { background: transparent; max-height: 100000px; }")
 
     def paintEvent(self, e):
@@ -940,10 +940,10 @@ class ScrubView(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAlignment(Qt.AlignCenter)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        self.setMinimumSize(160, 90)
-        self.setMaximumSize(320, 180)
-        self.resize(256, 144)
+        # Fixed, modest size: this sits in the queue card, and a taller preview
+        # steals its height from the queue list (selecting a video used to
+        # collapse the table to about one visible row).
+        self.setFixedSize(160, 90)
         self.setStyleSheet("background:#141417;border-radius:8px;color:#8c8c96;")
         self.setToolTip("2D view of the source at the playhead — move the Preview slider to look through the video")
         self._img = None
@@ -2180,6 +2180,7 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(4, QHeaderView.Fixed)
         self.table.setColumnWidth(4, 36)
         self.table.setMinimumWidth(0)
+        self.table.setMinimumHeight(180)   # header + ~3 rows always visible, preview or not
         self.table.setTextElideMode(Qt.ElideRight)
         self.table.setWordWrap(False)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -2249,6 +2250,10 @@ class MainWindow(QMainWindow):
         qrow.addWidget(self.pb_queue, 1)
         gl.addLayout(qrow)
         stats.addWidget(gc, 1)
+        # Cap the stats row: the gauge/sparkline are decorative at large sizes,
+        # and every pixel here is taken from the queue list above.
+        sc.setMaximumHeight(150)
+        gc.setMaximumHeight(150)
         leftc.addLayout(stats)
 
         # ----- tools card: preview, reel, output
@@ -3917,6 +3922,18 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        # Short window: shrink the scrub preview and the queue's floor together
+        # so the preview never overlaps the queue list.
+        if hasattr(self, "scrub") and hasattr(self, "table"):
+            if e.size().height() >= 880:
+                want, floor = (160, 90), 180
+            else:
+                want, floor = (128, 72), 135
+            if (self.scrub.width(), self.scrub.height()) != want:
+                self.scrub.setFixedSize(*want)
+                self.scrub._paint()
+            if self.table.minimumHeight() != floor:
+                self.table.setMinimumHeight(floor)
         QTimer.singleShot(0, self._dock_live)
 
     def changeEvent(self, e):
