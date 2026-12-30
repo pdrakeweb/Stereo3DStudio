@@ -309,7 +309,7 @@ def build_args(s, input_path, output_dir, preview=False):
         cuda_stream=bool(s["cuda_stream"]) and gpu >= 0,
         recursive=bool(s["recursive"]) and path.isdir(input_path),
         resume=False,                 # always render from scratch; never skip/continue by file name
-        disable_scene_cache=True,     # don't reuse scene data cached under the movie's name
+        disable_scene_cache=False,    # cache keyed by abspath+size+mtime+max_fps (iw3 scene_boundary_cache)
         skip_error=True,
         metadata=("filename" if s["metadata_in_name"] else None),
         **flags,
