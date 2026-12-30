@@ -1187,7 +1187,9 @@ def process_video_full(input_filename, output_path, args, depth_model, side_mode
             return
 
     make_parent_dir(output_filename)
-    if args.scene_detect or args.scene_detect_only:
+    if getattr(args, "scene_segment_pts", None) is not None:
+        segment_pts = set(args.scene_segment_pts)
+    elif args.scene_detect or args.scene_detect_only:
         segment_pts = None
         if not args.disable_scene_cache:
             segment_pts = try_load_scene_cache(input_filename, args)
@@ -1279,6 +1281,9 @@ def process_video_full(input_filename, output_path, args, depth_model, side_mode
                 device=args.state["device"],
                 hwaccel=args.hwaccel,
                 disable_software_fallback=args.disable_software_fallback,
+                frame_start=getattr(args, "frame_start", None),
+                frame_end=getattr(args, "frame_end", None),
+                drop_audio=getattr(args, "drop_audio", False),
             )
     else:
         extra_queue = 1 if len(args.state["devices"]) == 1 else 0
@@ -1315,6 +1320,9 @@ def process_video_full(input_filename, output_path, args, depth_model, side_mode
                     device=args.state["device"],
                     hwaccel=args.hwaccel,
                     disable_software_fallback=args.disable_software_fallback,
+                    frame_start=getattr(args, "frame_start", None),
+                    frame_end=getattr(args, "frame_end", None),
+                    drop_audio=getattr(args, "drop_audio", False),
                 )
         finally:
             frame_callback.shutdown()
