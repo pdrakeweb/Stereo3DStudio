@@ -122,9 +122,13 @@ class ColorTransform:
             if src_fmt in ColorTransform.DLPACK_SUPPORTED_FORMATS and hasattr(plane, "__dlpack__"):
                 if i == 0 and src_fmt == "cuda":
                     # Ensure hardware decoder has finished writing to the planes.
-                    if torch.cuda.default_stream() != torch.cuda.current_stream():
-                        # hwcontext_cuda uses default stream(0x0)
-                        torch.cuda.default_stream().synchronize()
+                    # Sync the *target* device, not whatever device is current
+                    # on this thread (they differ when GPU index != 0).
+                    dev = torch.device(device)
+                    if dev.type == "cuda":
+                        if torch.cuda.default_stream(dev) != torch.cuda.current_stream(dev):
+                            # hwcontext_cuda uses default stream(0x0)
+                            torch.cuda.default_stream(dev).synchronize()
 
                 t = torch.from_dlpack(plane.__dlpack__())
                 if src_fmt != "cuda":
@@ -774,21 +778,25 @@ class OutputTransform:
         y_p, uv_p = ColorTransform.to_yuv_planes(y, u, v, out_format=internal_pix_fmt)
 
         if self.is_cuda_dlpack_supported(x):
-            # For NVENC
-            # Ensure PyTorch has finished writing to y_p and uv_p
-            if self.cuda_stream is None:
-                if torch.cuda.default_stream() != torch.cuda.current_stream():
-                    torch.cuda.current_stream().synchronize()
-            else:
-                if torch.cuda.current_stream() != self.cuda_stream:
-                    torch.cuda.current_stream().synchronize()
-            frame = av.VideoFrame.from_dlpack(
-                (y_p, uv_p),
-                format=internal_pix_fmt,
-                primary_ctx=False,
-                current_ctx=True,
-                cuda_context=self.cuda_context,
-            )
+            # For NVENC. DLPack export requires the tensor's device to be
+            # torch's current device, so scope this to x.device; the calling
+            # thread's current device may be a different GPU (e.g. GPU 0
+            # while converting on GPU 1).
+            with torch.cuda.device(x.device):
+                # Ensure PyTorch has finished writing to y_p and uv_p
+                if self.cuda_stream is None:
+                    if torch.cuda.default_stream(x.device) != torch.cuda.current_stream(x.device):
+                        torch.cuda.current_stream(x.device).synchronize()
+                else:
+                    if torch.cuda.current_stream(x.device) != self.cuda_stream:
+                        torch.cuda.current_stream(x.device).synchronize()
+                frame = av.VideoFrame.from_dlpack(
+                    (y_p, uv_p),
+                    format=internal_pix_fmt,
+                    primary_ctx=False,
+                    current_ctx=True,
+                    cuda_context=self.cuda_context,
+                )
         else:
             # For software encoders
             y_p = y_p.contiguous().cpu()
@@ -955,12 +963,15 @@ def setup_color_transform(
         # Either way, stream synchronization is required,
         # so this does not make it any faster.
         cuda_stream = None  # torch.cuda.Stream()
-        cuda_context = CudaContext(
-            device_id=device_id,
-            current_ctx=True,
-            primary_ctx=False,
-            cuda_stream=int(cuda_stream.cuda_stream) if cuda_stream is not None else None,
-        )
+        # current_ctx=True binds to the current CUDA context, so make the
+        # selected device current while creating it (GPU index may != 0).
+        with torch.cuda.device(device_id):
+            cuda_context = CudaContext(
+                device_id=device_id,
+                current_ctx=True,
+                primary_ctx=False,
+                cuda_stream=int(cuda_stream.cuda_stream) if cuda_stream is not None else None,
+            )
 
     output_reformatter = OutputTransform(
         dst_pix_fmt=pix_fmt,
