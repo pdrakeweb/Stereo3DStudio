@@ -952,8 +952,16 @@ def setup_color_transform(
         }
 
     cuda_context = cuda_stream = None
+    # The CUDA-frame (DLPack) path requires the encoder to run on the same
+    # GPU that produced the frames. When NVENC runs on a different GPU
+    # (options["gpu"] != compute device, e.g. P100 compute + A4000 encode
+    # for >4096-wide output), leave cuda_context None so frames travel via
+    # CPU memory to the encoder instead.
+    encode_gpu = (getattr(config, "options", None) or {}).get("gpu")
+    same_gpu = encode_gpu is None or device is None or int(encode_gpu) == device.index
     if (
-        is_nvidia_gpu(device)
+        same_gpu
+        and is_nvidia_gpu(device)
         and config.video_codec in {"h264_nvenc", "hevc_nvenc"}
         and config.pix_fmt in {"nv12", "p010le"}
     ):
