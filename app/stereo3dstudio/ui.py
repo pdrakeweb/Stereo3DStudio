@@ -46,6 +46,8 @@ QLabel#up {{ color: {GREEN}; font-weight: 600; }}
 QLabel#section {{ color: {MUTED}; font-size: 8.5pt; font-weight: 600; }}
 QLabel#chip {{ background: {CARD}; color: {TXT}; border-radius: 15px; padding: 7px 16px; }}
 QLabel#chipwarn {{ background: #3a2226; color: #ff9a9c; border-radius: 15px; padding: 7px 16px; }}
+QLabel#phase {{ background: #3b2f35; color: {TXT}; border: 1px solid #5a3d46; border-radius: 9px;
+    padding: 3px 9px; font-weight: 800; }}
 QLabel#datepill {{ border: 1px solid #3a3a42; border-radius: 10px; padding: 7px 12px; color: {MUTED}; }}
 QPushButton {{ background: {ROW}; border: none; border-radius: 10px; padding: 7px 14px; }}
 QPushButton:hover {{ background: #3a3a41; }}
@@ -2020,11 +2022,19 @@ class MainWindow(QMainWindow):
         self.paused = False
         self._rate = (0.0, 0, 0.0)  # (t, n, fps)
         self._loading = False
+        self._phase = "Idle"
+        self._active_phase = "Idle"
+        self._phase_detail = ""
+        self._preset_baseline = None
+        self._preset_dirty = False
+        self._preset_base_labels = {}
 
         self._build()
         last = S.load_last()
         self._apply(last)
         self._refresh_presets(select=last.get("preset"))           # the preset you used last, shown again
+        self._init_preset_baseline()
+        self._connect_preset_dirty_signals()
         try:
             self.tabs.setCurrentIndex(int(last.get("settings_tab", 0)))
         except Exception:
@@ -2040,6 +2050,7 @@ class MainWindow(QMainWindow):
     def save_settings(self):
         """Write the last-used settings (only when something changed)."""
         try:
+            self._update_preset_dirty()
             s = self.collect()
             blob = json.dumps(s, sort_keys=True, default=str)
             if blob != self._saved_json:
@@ -2258,9 +2269,21 @@ class MainWindow(QMainWindow):
         gc = card()
         gl = QVBoxLayout(gc)
         gl.setContentsMargins(20, 16, 20, 14)
+        prow = QHBoxLayout()
+        prow.setContentsMargins(0, 0, 0, 0)
+        prow.setSpacing(8)
         h = QLabel("Progress")
         h.setObjectName("h2")
-        gl.addWidget(h)
+        prow.addWidget(h)
+        prow.addStretch(1)
+        self.lbl_phase = QLabel("Phase: Idle")
+        self.lbl_phase.setObjectName("phase")
+        self.lbl_phase.setAlignment(Qt.AlignCenter)
+        self.lbl_phase.setMinimumWidth(0)
+        self.lbl_phase.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.lbl_phase.setToolTip("Current conversion phase")
+        prow.addWidget(self.lbl_phase)
+        gl.addLayout(prow)
         self.pb_cur = Gauge()
         gl.addWidget(self.pb_cur, 1)
         qrow = QHBoxLayout()
@@ -2459,9 +2482,13 @@ class MainWindow(QMainWindow):
         h = QLabel("Settings")
         h.setObjectName("h2")
         rl.addWidget(h)
-        prs = QHBoxLayout()
+        prs = QVBoxLayout()
+        prs.setContentsMargins(0, 0, 0, 0)
+        prs.setSpacing(6)
         self.cb_preset = QComboBox()
         self.cb_preset.setMinimumWidth(120)
+        self.cb_preset.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.cb_preset.setToolTip("Selected preset")
         self.cb_preset.activated.connect(self._on_preset)
         b_save = QPushButton("Save")
         b_save.setToolTip("Overwrite the selected preset with the current settings")
@@ -2473,10 +2500,17 @@ class MainWindow(QMainWindow):
         self.btn_preset_save_as = b_save_as
         b_del = QPushButton("Delete")
         b_del.clicked.connect(self.delete_preset)
-        prs.addWidget(self.cb_preset, 1)
-        prs.addWidget(b_save)
-        prs.addWidget(b_save_as)
-        prs.addWidget(b_del)
+        # Full-width preset name on its own row: "(unsaved changes)" must not
+        # be truncated away by the Save/Save As/Delete buttons beside it.
+        prs.addWidget(self.cb_preset)
+        preset_buttons = QHBoxLayout()
+        preset_buttons.setContentsMargins(0, 0, 0, 0)
+        preset_buttons.setSpacing(6)
+        preset_buttons.addStretch(1)
+        preset_buttons.addWidget(b_save)
+        preset_buttons.addWidget(b_save_as)
+        preset_buttons.addWidget(b_del)
+        prs.addLayout(preset_buttons)
         rl.addLayout(prs)
         # Visible confirmation for preset actions (the log panel is hidden by default,
         # so a log line alone gives no indication that Save did anything).
@@ -3090,6 +3124,154 @@ class MainWindow(QMainWindow):
             ok = False
         self.ck_aa.setEnabled(ok)
 
+    # ---------- current phase
+    def _set_phase(self, phase, detail=None, active=True):
+        """Show the current phase prominently; detail stays in the Speed card.
+
+        Progress descriptions from iw3 are mostly filenames, which made it
+        unclear whether the app was analysing scenes, converting, exporting
+        audio, or doing something else. The phase chip is always visible in
+        the Progress card, including before the first progress update.
+        """
+        phase = str(phase or "Idle")
+        self._phase = phase
+        if active:
+            self._active_phase = phase
+        if detail is not None:
+            self._phase_detail = str(detail)
+        if hasattr(self, "lbl_phase"):
+            self.lbl_phase.setText(f"Phase: {phase}")
+            self.lbl_phase.setToolTip(
+                f"Current phase: {phase}" + (f"\n{self._phase_detail}" if self._phase_detail else ""))
+        if detail is not None and hasattr(self, "lbl_cur"):
+            self.lbl_cur.setText(str(detail))
+
+    @staticmethod
+    def _phase_for_desc(desc):
+        """Map an iw3 progress description to (phase, detail)."""
+        desc = str(desc or "").strip()
+        suffixes = (
+            (": Scene Boundary Detection", "Scene-cut detection"),
+            (": AutoCrop Analysis", "Auto-crop analysis"),
+            (": picking moments", "Picking moments"),
+            (": cutting moments", "Cutting moments"),
+        )
+        for suffix, phase in suffixes:
+            if desc.endswith(suffix):
+                return phase, desc[:-len(suffix)]
+        if desc == "Images":
+            return "Converting images", ""
+        if desc.endswith(" Audio"):
+            return "Exporting audio", desc[:-6]
+        if desc.endswith(" Frames"):
+            return "Converting frames", desc[:-7]
+        return "Converting to 3D", desc
+
+    # ---------- preset dirty state
+    @staticmethod
+    def _canonical_setting(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, float):
+            return round(value, 4)
+        if isinstance(value, (list, tuple)):
+            return tuple(MainWindow._canonical_setting(v) for v in value)
+        if isinstance(value, dict):
+            return tuple(sorted((k, MainWindow._canonical_setting(v)) for k, v in value.items()))
+        return value
+
+    def _preset_snapshot(self, values=None):
+        """Settings a preset controls, excluding app/title/output state.
+
+        Loading a preset preserves the output folder, title, moments, and
+        app options, so changing those must not mark the preset unsaved.
+        Everything else in collect() is compared with the loaded/saved
+        baseline; reverting a change therefore clears the indicator.
+        """
+        values = self.collect() if values is None else values
+        excluded = {"output_dir", "preset", "settings_tab", "reel_moments", *S.APP_OPTIONS}
+        return {
+            k: self._canonical_setting(v)
+            for k, v in values.items()
+            if k not in excluded and not k.startswith("title_")
+        }
+
+    def _capture_preset_baseline(self, values=None):
+        self._preset_baseline = self._preset_snapshot(values)
+        self._preset_dirty = False
+        self._update_preset_dirty()
+
+    def _init_preset_baseline(self):
+        """Baseline for the preset selected at startup.
+
+        Last-used settings may already differ from that preset; comparing
+        against the preset (with preserved app/title/output fields taken
+        from the current settings) shows that immediately.
+        """
+        name = self.cb_preset.currentData() if hasattr(self, "cb_preset") else None
+        if not name:
+            self._preset_baseline = None
+            self._preset_dirty = False
+            return
+        try:
+            expected = S.load_preset(name)
+            current = self.collect()
+            for k in ("output_dir", "reel_moments", *S.APP_OPTIONS):
+                if k in current:
+                    expected[k] = current[k]
+            expected.update(self._title_settings())
+            self._preset_baseline = self._preset_snapshot(expected)
+        except Exception:
+            self._preset_baseline = self._preset_snapshot()
+        self._update_preset_dirty()
+
+    def _connect_preset_dirty_signals(self):
+        """Update the unsaved indicator as soon as a setting changes."""
+        seen = set()
+        for widget in self.findChildren(QWidget):
+            if widget is getattr(self, "cb_preset", None):
+                continue
+            signal = None
+            if isinstance(widget, QComboBox):
+                signal = widget.currentIndexChanged
+            elif isinstance(widget, QCheckBox):
+                signal = widget.toggled
+            elif isinstance(widget, (QSpinBox, QDoubleSpinBox, QSlider)):
+                signal = widget.valueChanged
+            elif isinstance(widget, QLineEdit):
+                signal = widget.textChanged
+            if signal is not None and id(widget) not in seen:
+                seen.add(id(widget))
+                signal.connect(lambda *_: self._update_preset_dirty())
+
+    def _update_preset_dirty(self):
+        if not hasattr(self, "cb_preset") or getattr(self, "_loading", False):
+            return
+        index = self.cb_preset.currentIndex()
+        name = self.cb_preset.currentData()
+        if index < 0 or not name:
+            self._preset_dirty = False
+            self.cb_preset.setToolTip("Selected preset")
+            return
+        if self._preset_baseline is None:
+            self._init_preset_baseline()
+            return
+        try:
+            dirty = self._preset_snapshot() != self._preset_baseline
+        except Exception:
+            return
+        self._preset_dirty = dirty
+        base = self._preset_base_labels.get(index)
+        if base is None:
+            base = self.cb_preset.itemText(index).removesuffix(" (unsaved changes)")
+            self._preset_base_labels[index] = base
+        label = base + (" (unsaved changes)" if dirty else "")
+        if self.cb_preset.itemText(index) != label:
+            self.cb_preset.setItemText(index, label)
+        self.cb_preset.setToolTip(
+            f"“{name}” has unsaved changes — Save overwrites it, or Save As… keeps both."
+            if dirty else f"Selected preset: {name}")
+
     # ---------- presets
     def _refresh_presets(self, select=None):
         self.cb_preset.blockSignals(True)
@@ -3104,6 +3286,11 @@ class MainWindow(QMainWindow):
         if select:
             self._set_combo_data(self.cb_preset, select)
         self.cb_preset.blockSignals(False)
+        self._preset_base_labels = {
+            i: self.cb_preset.itemText(i).removesuffix(" (unsaved changes)")
+            for i in range(self.cb_preset.count())
+        }
+        self._update_preset_dirty()
 
     def _auto_image_preset(self, added):
         """Images added -> Lotus image preset; videos added later -> back to the settings from before."""
@@ -3117,6 +3304,8 @@ class MainWindow(QMainWindow):
             self._set_combo_data(self.cb_preset, IMAGE_PRESET)     # loads it via _on_preset
             if self.cb_preset.currentData() == IMAGE_PRESET and self.cb_model.currentData() != "Lotus_D":
                 self._on_preset(0)
+            else:
+                self._init_preset_baseline()
             self.append_log(f"Images added — switched to “{IMAGE_PRESET}”.")
         elif "Video" in added and saved is not None:
             self._pre_image_settings = None
@@ -3126,12 +3315,18 @@ class MainWindow(QMainWindow):
             self.cb_preset.blockSignals(True)
             self.cb_preset.setCurrentIndex(0)
             self.cb_preset.blockSignals(False)
+            self._preset_baseline = None
+            self._preset_dirty = False
             self._apply(saved)
+            self._update_preset_dirty()
             self.append_log("Videos added — switched back to your video settings.")
 
     def _on_preset(self, _i):
         name = self.cb_preset.currentData()
         if not name:
+            self._preset_baseline = None
+            self._preset_dirty = False
+            self._update_preset_dirty()
             return
         try:
             s = S.load_preset(name)
@@ -3143,6 +3338,7 @@ class MainWindow(QMainWindow):
                 if k in cur:
                     s[k] = cur[k]
             self._apply(s)
+            self._capture_preset_baseline()
             self.append_log(f"Preset loaded: {name}")
         except Exception as e:
             QMessageBox.warning(self, APP_NAME, f"Could not load preset:\n{e}")
@@ -3174,6 +3370,7 @@ class MainWindow(QMainWindow):
             self._preset_feedback(f"Preset NOT saved: {e}", ok=False)
             QMessageBox.warning(self, APP_NAME, f"Could not save preset:\n{e}")
             return
+        self._capture_preset_baseline()
         self._refresh_presets(select=saved)
         self.append_log(f"Preset saved: {saved}")
         self._preset_feedback(
@@ -3200,6 +3397,7 @@ class MainWindow(QMainWindow):
                 self._preset_feedback(f"Preset NOT saved: {e}", ok=False)
                 QMessageBox.warning(self, APP_NAME, f"Could not save preset:\n{e}")
                 return
+            self._capture_preset_baseline()
             self._refresh_presets(select=saved)
             self.append_log(f"Preset saved: {saved}")
             self._preset_feedback(
@@ -3212,6 +3410,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, "Select one of your own presets to delete (built-in ★ presets can't be removed).")
             return
         S.delete_preset(name)
+        self._preset_baseline = None
+        self._preset_dirty = False
         self._refresh_presets()
         self._preset_feedback(f"Deleted preset \u201c{name}\u201d.")
 
@@ -3266,6 +3466,9 @@ class MainWindow(QMainWindow):
                 s[k] = v
         self._apply(S._merged(s))
         self._set_combo_data(self.cb_preset, None)
+        self._preset_baseline = None
+        self._preset_dirty = False
+        self._update_preset_dirty()
         model = S.DEPTH_MODEL_LABELS.get(s["depth_model"], s["depth_model"])
         msg = (f"Settings loaded from {path.basename(p)} (made with Stereo3D Studio {info.get('version', '?')} "
                f"from {info.get('source', '?')}): {model}")
@@ -3622,6 +3825,7 @@ class MainWindow(QMainWindow):
             w.view.setText("Waiting for the first converted frame…")
             w.show()
         self._set_status(r, "Queued", "")
+        self._set_phase("Preparing preview", path.basename(item["path"]))
         self._run_dirs.append(self._output_for(item["path"]))
         self.converter.start([(item["id"], item["path"], {"sizzle": (total, clip)})], s,
                              self._output_for(item["path"]))
@@ -3736,6 +3940,7 @@ class MainWindow(QMainWindow):
         if not self._pending:
             return False
         i, p, out, *opts = self._pending.pop(0)
+        self._set_phase("Preparing", path.basename(p))
         if out not in self._run_dirs:
             self._run_dirs.append(out)
         self.converter.start([(i, p, opts[0]) if opts else (i, p)], self._settings, out)
@@ -3752,7 +3957,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setText("Stopping…")
         self.btn_stop.setEnabled(False)
         self.btn_pause.setEnabled(False)
-        self.lbl_cur.setText("Stopping…")
+        self._set_phase("Stopping", "Stopping…", active=False)
         self.append_log("Stop requested — finishing the current frame, then stopping.")
         self.converter.stop()
 
@@ -3762,12 +3967,15 @@ class MainWindow(QMainWindow):
         self.paused = not self.paused
         self.converter.pause(self.paused)
         self.btn_pause.setText("Resume" if self.paused else "Pause")
-        self.lbl_cur.setText("Paused — press Resume to continue" if self.paused
-                             else "Resuming…")
+        if self.paused:
+            self._set_phase("Paused", "Paused — press Resume to continue", active=False)
+        else:
+            self._set_phase(getattr(self, "_active_phase", "Converting to 3D"), "Resuming…")
         self.append_log("Paused." if self.paused else "Resumed.")
 
     def on_progress(self, phase, desc, n, total):
         now = time.time()
+        phase_name, detail = self._phase_for_desc(desc)
         if phase == "start":
             self.pb_cur.setMaximum(max(total, 1))
             self.pb_cur.setValue(0)
@@ -3776,6 +3984,16 @@ class MainWindow(QMainWindow):
             # each pass (scene analysis, auto-crop, conversion) runs at a very different speed:
             # start a fresh line so a fast analysis pass can't squash the conversion line flat
             self.speed_line.clear()
+            self.lbl_speed.setText("—")
+            self.lbl_eta.setText("")
+            if getattr(self, "_stopping", False):
+                self._set_phase("Stopping", "Stopping…", active=False)
+            elif getattr(self, "paused", False):
+                self._active_phase = phase_name
+                self._set_phase("Paused", "Paused — press Resume to continue", active=False)
+            else:
+                suffix = f" — frame 0 / {total:,}" if total else " — starting…"
+                self._set_phase(phase_name, (detail[:48] + suffix) if detail else suffix.strip(" —"))
         elif phase == "update":
             self.pb_cur.setMaximum(max(total, 1))
             self.pb_cur.setValue(min(n, max(total, 1)))
@@ -3785,13 +4003,14 @@ class MainWindow(QMainWindow):
                 fps = inst if fps == 0 else fps * 0.7 + inst * 0.3
                 self._rate = (now, n, fps)
                 self.speed_line.push(fps)
-            label = desc or "Converting"
             if getattr(self, "_stopping", False):
-                self.lbl_cur.setText("Stopping…")
+                self._set_phase("Stopping", "Stopping…", active=False)
             elif getattr(self, "paused", False):
-                self.lbl_cur.setText("Paused — press Resume to continue")
+                self._active_phase = phase_name
+                self._set_phase("Paused", "Paused — press Resume to continue", active=False)
             else:
-                self.lbl_cur.setText(f"{label[:48]} — frame {n:,} / {total:,}")
+                label = detail[:48] if detail else phase_name
+                self._set_phase(phase_name, f"{label} — frame {n:,} / {total:,}")
             if fps > 0:
                 self.lbl_speed.setText(f"{fps:.1f}<span style='font-size:12pt;font-weight:600;color:{MUTED}'>"
                                        f"&nbsp;fps</span>")
@@ -3799,6 +4018,13 @@ class MainWindow(QMainWindow):
                     rem = (total - n) / fps
                     self.lbl_eta.setText(f"<span style='color:{GREEN};font-weight:600'>ETA "
                                          f"{int(rem // 3600)}:{int(rem % 3600 // 60):02d}:{int(rem % 60):02d}</span>")
+        elif phase == "close":
+            if getattr(self, "_stopping", False):
+                self._set_phase("Stopping", "Stopping…", active=False)
+            elif getattr(self, "paused", False):
+                self._set_phase("Paused", "Paused — press Resume to continue", active=False)
+            elif self.converter.running():
+                self._set_phase("Preparing next step", detail[:48] if detail else phase_name)
 
     @staticmethod
     def _hms(sec):
@@ -3812,6 +4038,27 @@ class MainWindow(QMainWindow):
 
     def on_item(self, item_id, status, info):
         r = self._row_of(item_id)
+        name = path.basename(self.items[r]["path"]) if r >= 0 else ""
+        if status == "Downloading":
+            self._set_phase("Downloading model", info or name)
+        elif status == "Working":
+            info_l = str(info or "").lower()
+            if "cutting your moments" in info_l:
+                self._set_phase("Cutting moments", name)
+            elif "picking preview moments" in info_l:
+                self._set_phase("Picking moments", name)
+            elif "converting preview" in info_l:
+                self._set_phase("Converting preview", name)
+            elif info_l.startswith("sharp "):
+                self._set_phase("Converting SHARP scene", info)
+            elif not getattr(self, "_stopping", False) and not getattr(self, "paused", False):
+                self._set_phase("Preparing", name)
+        elif status in ("Done", "Preview ready"):
+            self._set_phase("Finishing", name)
+        elif status == "Error":
+            self._set_phase("Error", name, active=False)
+        elif status == "Stopped":
+            self._set_phase("Stopped", name, active=False)
         if status == "Working":                     # current file's render clock
             self._item_t0 = time.time()
             self._tick_elapsed()
@@ -3848,7 +4095,9 @@ class MainWindow(QMainWindow):
         self.speed_line.stop()
         self._line_started = False
         elapsed = time.time() - getattr(self, "_t_start", time.time())
-        self.lbl_cur.setText(("Stopped" if stopped else "Finished") + f" in {elapsed / 60:.1f} min")
+        self._set_phase("Stopped" if stopped else "Finished",
+                        ("Stopped" if stopped else "Finished") + f" in {elapsed / 60:.1f} min",
+                        active=False)
         for r in range(self.table.rowCount()):
             if self.table.item(r, self.COL_STATUS).text() == "Queued":
                 self._set_status(r, "Ready", "")
@@ -3875,7 +4124,8 @@ class MainWindow(QMainWindow):
             return
         self._previewing = True
         self._update_buttons()
-        self.lbl_cur.setText("Rendering preview… (first run downloads the depth model)")
+        self._set_phase("Rendering preview frame",
+                        "Rendering preview… (first run downloads the depth model)")
         self.pb_cur.setMaximum(0)
         tmp = path.join(tempfile.gettempdir(), "Stereo3DStudio_preview")
 
@@ -3896,10 +4146,10 @@ class MainWindow(QMainWindow):
         self.pb_cur.setValue(0)
         self._update_buttons()
         if im is None:
-            self.lbl_cur.setText("Preview failed")
+            self._set_phase("Preview failed", "Preview failed", active=False)
             QMessageBox.warning(self, APP_NAME, f"Preview failed:\n{title}\n\nOpen the Log for details.")
             return
-        self.lbl_cur.setText("Idle")
+        self._set_phase("Idle", "Idle", active=False)
         t = getattr(self, "_preview_t", None)
         info = f"Frame at {_fmt_t(t)}" if t is not None else ""
         dlg = getattr(self, "_preview_dlg", None)
