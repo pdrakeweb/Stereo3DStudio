@@ -33,6 +33,19 @@ from .utils import (
 from .video_preprocessor import VideoPreprocessor
 
 
+def _stopped(stop_event):
+    return stop_event is not None and stop_event.is_set()
+
+
+def _wait_suspend(suspend_event, stop_event):
+    """Wait while paused, but wake promptly if Stop is pressed."""
+    if suspend_event is None:
+        return
+    while not suspend_event.wait(timeout=0.2):
+        if _stopped(stop_event):
+            return
+
+
 def _print_len(stream):
     sw_format = VideoMetadata.from_file(stream.container.name)
     print("frames", sw_format.stream_frames)
@@ -311,15 +324,23 @@ def _process_video(
     GC_INTERVAL = 32
     try:
         for packet in input_container.demux(streams):
+            if _stopped(stop_event):
+                break
             if packet.pts is not None:
                 if end_time is not None and packet.stream.type == "video" and end_time < packet.pts * packet.time_base:
                     break
             if packet.stream.type == "video":
                 for frame in safe_decode(packet, strict=disable_software_fallback):
+                    if _stopped(stop_event):
+                        break
                     for out_frame in video_preprocessor.update(frame):
+                        if _stopped(stop_event):
+                            break
                         if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
                             gc.collect()
                         for new_frame in get_new_frames(frame_callback(out_frame)):
+                            if _stopped(stop_event):
+                                break
                             reformatted_frame = output_reformatter(new_frame)
                             if uninitialized:
                                 set_output_size_and_flash(
@@ -350,13 +371,32 @@ def _process_video(
                                 else:
                                     output_container.mux(enc_packets)
 
-            if suspend_event is not None:
-                suspend_event.wait()
-            if stop_event is not None and stop_event.is_set():
+            _wait_suspend(suspend_event, stop_event)
+            if _stopped(stop_event):
                 break
 
-        for out_frame in video_preprocessor.flush():
-            for new_frame in get_new_frames(frame_callback(out_frame)):
+        if _stopped(stop_event):
+            # Stop means stop: do not flush the preprocessor, the frame pool or
+            # the encoder. Draining a slow encoder queue here is what made
+            # Stop appear to do nothing.
+            pass
+        else:
+            for out_frame in video_preprocessor.flush():
+                for new_frame in get_new_frames(frame_callback(out_frame)):
+                    if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
+                        gc.collect()
+
+                    ref_frame = output_reformatter(new_frame)
+                    if uninitialized:
+                        set_output_size_and_flash(output_container, video_output_stream, ref_frame, unmux_packets)
+                        uninitialized = False
+
+                    enc_packets = video_output_stream.encode(ref_frame)
+                    if enc_packets:
+                        output_container.mux(enc_packets)
+                    pbar.update(1)
+
+            for new_frame in get_new_frames(frame_callback(None)):
                 if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
                     gc.collect()
 
@@ -364,28 +404,14 @@ def _process_video(
                 if uninitialized:
                     set_output_size_and_flash(output_container, video_output_stream, ref_frame, unmux_packets)
                     uninitialized = False
-
                 enc_packets = video_output_stream.encode(ref_frame)
                 if enc_packets:
                     output_container.mux(enc_packets)
                 pbar.update(1)
 
-        for new_frame in get_new_frames(frame_callback(None)):
-            if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
-                gc.collect()
-
-            ref_frame = output_reformatter(new_frame)
-            if uninitialized:
-                set_output_size_and_flash(output_container, video_output_stream, ref_frame, unmux_packets)
-                uninitialized = False
-            enc_packets = video_output_stream.encode(ref_frame)
+            enc_packets = video_output_stream.encode(None)
             if enc_packets:
                 output_container.mux(enc_packets)
-            pbar.update(1)
-
-        enc_packets = video_output_stream.encode(None)
-        if enc_packets:
-            output_container.mux(enc_packets)
     except KeyboardInterrupt:
         output_reformatter.synchronize()
         pbar.close()
@@ -407,10 +433,15 @@ def _process_video(
     output_container.close()
     input_container.close()
 
-    if not (stop_event is not None and stop_event.is_set()):
-        # success
+    if _stopped(stop_event):
         if path.exists(output_path_tmp):
-            try_replace(output_path_tmp, output_path)
+            try:
+                os.remove(output_path_tmp)
+            except OSError:
+                pass
+    elif path.exists(output_path_tmp):
+        # success
+        try_replace(output_path_tmp, output_path)
 
 
 def generate_video(
@@ -528,14 +559,14 @@ def generate_video(
             if enc_packet:
                 output_container.mux(enc_packet)
             pbar.update(1)
-        if suspend_event is not None:
-            suspend_event.wait()
-        if stop_event is not None and stop_event.is_set():
+        _wait_suspend(suspend_event, stop_event)
+        if _stopped(stop_event):
             break
 
-    packet = video_output_stream.encode(None)
-    if packet:
-        output_container.mux(packet)
+    if not _stopped(stop_event):
+        packet = video_output_stream.encode(None)
+        if packet:
+            output_container.mux(packet)
 
     output_reformatter.synchronize()
     pbar.close()
@@ -666,17 +697,16 @@ def hook_frame(
                         consume_generator(frame_callback(out_frame))
                         pbar.update(1)
 
-            if suspend_event is not None:
-                suspend_event.wait()
-            if stop_event is not None and stop_event.is_set():
+            _wait_suspend(suspend_event, stop_event)
+            if _stopped(stop_event):
                 break
 
-        for out_frame in video_preprocessor.flush():
-            consume_generator(frame_callback(out_frame))
-            if not keyframe_only:
-                pbar.update(1)
-
-        consume_generator(frame_callback(None))
+        if not _stopped(stop_event):
+            for out_frame in video_preprocessor.flush():
+                consume_generator(frame_callback(out_frame))
+                if not keyframe_only:
+                    pbar.update(1)
+            consume_generator(frame_callback(None))
     finally:
         input_container.close()
         pbar.close()
