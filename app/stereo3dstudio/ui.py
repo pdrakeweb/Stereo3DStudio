@@ -1157,7 +1157,7 @@ class SliderSpin(QWidget):
     the numeric endpoint labels."""
 
     def __init__(self, lo, hi, step, decimals=2, tip="", invert=False,
-                 left_label=None, right_label=None):
+                 left_label=None, right_label=None, value_labels=None):
         super().__init__()
         self.lo, self.hi, self.decimals, self.invert = lo, hi, decimals, invert
         self.scale = 10 ** decimals
@@ -1170,6 +1170,9 @@ class SliderSpin(QWidget):
         self.slider.setRange(int(lo * self.scale), int(hi * self.scale))
         self.slider.setTickPosition(QSlider.TicksBelow)
         self.slider.setTickInterval(max(1, int(round((hi - lo) * self.scale / 10))))
+        self.slider.setSingleStep(max(1, int(round(step * self.scale))))
+        self.slider.setPageStep(max(1, int(round(step * self.scale))))
+        self.value_labels = value_labels
         self.spin = QDoubleSpinBox() if decimals else QSpinBox()
         self.spin.setRange(lo, hi)
         self.spin.setSingleStep(step)
@@ -1183,7 +1186,19 @@ class SliderSpin(QWidget):
         self.spin.setObjectName("slidervalue")
         self.spin.setToolTip("Current value \u2014 type a number or drag the slider")
         lay.addWidget(self.slider, 1)
-        lay.addWidget(self.spin)
+        if value_labels:
+            # Discrete stops: show the stop's name instead of its number.
+            self.spin.hide()
+            self.lbl_value = QLabel(value_labels[0])
+            self.lbl_value.setObjectName("slidervalue")
+            self.lbl_value.setAlignment(Qt.AlignCenter)
+            self.lbl_value.setFixedWidth(84)
+            self.lbl_value.setStyleSheet("font-weight: 700;")
+            lay.addWidget(self.lbl_value)
+            self.spin.valueChanged.connect(self._sync_value_label)
+            self._sync_value_label(self.spin.value())
+        else:
+            lay.addWidget(self.spin)
         outer.addLayout(lay)
         ends = QHBoxLayout()
         ends.setContentsMargins(0, 0, 0, 0)
@@ -1198,7 +1213,7 @@ class SliderSpin(QWidget):
         ends.addStretch(1)
         ends.addWidget(self.lbl_hi)
         spacer = QWidget()
-        spacer.setFixedWidth(76 + lay.spacing())
+        spacer.setFixedWidth((84 if value_labels else 76) + lay.spacing())
         ends.addWidget(spacer)
         outer.addLayout(ends)
         self.slider.valueChanged.connect(self._slider_changed)
@@ -1206,6 +1221,11 @@ class SliderSpin(QWidget):
         if tip:
             self.setToolTip(tip)
         self._sync_slider(self.spin.value())
+
+    def _sync_value_label(self, v):
+        if getattr(self, "value_labels", None):
+            i = max(0, min(len(self.value_labels) - 1, int(round(v))))
+            self.lbl_value.setText(self.value_labels[i])
 
     def _fmt(self, v):
         return f"{v:.{self.decimals}f}" if self.decimals else f"{int(v)}"
@@ -2654,7 +2674,15 @@ class MainWindow(QMainWindow):
             widget.setToolTip(tip)
         g.addWidget(lbl, r, 0)
         g.addWidget(widget, r, 1)
+        widget._row_label = lbl
         return widget
+
+    @staticmethod
+    def _set_row_visible(widget, visible):
+        widget.setVisible(visible)
+        lbl = getattr(widget, "_row_label", None)
+        if lbl is not None:
+            lbl.setVisible(visible)
 
     def _tab_3d(self):
         scroll, g = self._form()
@@ -2691,6 +2719,8 @@ class MainWindow(QMainWindow):
         for label, v in S.METHODS.items():
             self.cb_method.addItem(label, v)
         self.cb_method.currentIndexChanged.connect(lambda *_: self._method_changed())
+        self.lbl_method_settings = section("Method settings")
+        g.addWidget(self.lbl_method_settings, g.rowCount(), 0, 1, 2)
         self.cb_sharp = self._row(g, "SHARP render", QComboBox(),
                                   "SHARP only, videos: how big the two eyes are rendered before the frame is scaled "
                                   "to your Processing size. Rendering is SHARP's slow part — 720p (the default) is "
@@ -2702,6 +2732,19 @@ class MainWindow(QMainWindow):
                                       "up the previous frame with optical flow and steadies the fine detail where it "
                                       "matches (moving objects and scene cuts are left alone). A little slower.")
         g.addWidget(self.ck_sharp_stab, g.rowCount(), 1)
+        self.ck_sharp_pipe = QCheckBox("SHARP: predict next frame while rendering (video)")
+        self.ck_sharp_pipe.setToolTip("Runs SHARP prediction for the next frame on its own CUDA stream while "
+                                      "this frame renders. Faster on video; uses more VRAM.")
+        g.addWidget(self.ck_sharp_pipe, g.rowCount(), 1)
+        self.sl_inpaint = self._row(
+            g, "Inpaint quality",
+            SliderSpin(0, len(S.INPAINT_QUALITY) - 1, 1, 0,
+                       left_label="Fastest", right_label="Best",
+                       value_labels=[q["label"] for q in S.INPAINT_QUALITY]),
+            "Inpaint methods only. Best = full-resolution inpainting with full temporal overlap. "
+            "Faster stops run the inpaint model at a lower width (960-1920) and composite the filled "
+            "holes back at full resolution, and reduce temporal overlap -- output size is unchanged, "
+            "filled areas get softer and window-edge flicker risk rises.")
         self.cb_synth = self._row(g, "Synthesize", QComboBox(),
                                   "Both = artifacts split between eyes. Left/Right = one eye stays original.")
         for label, v in (("Both eyes", "both"), ("Right eye only", "right"), ("Left eye only", "left")):
@@ -2984,6 +3027,8 @@ class MainWindow(QMainWindow):
         self._set_combo_data(self.cb_method, s["method"])
         self._set_combo_data(self.cb_sharp, s.get("sharp_render", 720))
         self.ck_sharp_stab.setChecked(bool(s.get("sharp_stabilize", True)))
+        self.ck_sharp_pipe.setChecked(bool(s.get("sharp_pipeline", True)))
+        self.sl_inpaint.setValue(int(s.get("inpaint_quality", len(S.INPAINT_QUALITY) - 1)))
         self.ck_awake.setChecked(bool(s.get("keep_awake", True)))
         self._method_changed()
         self.sl_div.setValue(s["divergence"])
@@ -3050,6 +3095,8 @@ class MainWindow(QMainWindow):
             "method": self.cb_method.currentData(),
             "sharp_render": self.cb_sharp.currentData(),
             "sharp_stabilize": self.ck_sharp_stab.isChecked(),
+            "sharp_pipeline": self.ck_sharp_pipe.isChecked(),
+            "inpaint_quality": int(self.sl_inpaint.value()),
             "keep_awake": self.ck_awake.isChecked(),
             "divergence": round(self.sl_div.value(), 3),
             "convergence": round(self.sl_conv.value(), 3),
@@ -3134,12 +3181,23 @@ class MainWindow(QMainWindow):
         self._fill_models()
 
     def _method_changed(self):
-        """SHARP builds its own 3D scene, so the depth model menu doesn't apply to it."""
-        sharp = self.cb_method.currentData() == "sharp"
-        self.cb_model.setEnabled(not sharp)
-        self.cb_sharp.setEnabled(sharp)
-        self.ck_sharp_stab.setEnabled(sharp)
-        self.cb_model.setToolTip("Not used by SHARP — it predicts its own 3D scene from the picture." if sharp else "")
+        """Each method shows only its own settings.
+
+        SHARP builds its own 3D scene, so the depth-model rows don't apply to it;
+        the inpaint slider only applies to inpaint methods. Hidden settings keep
+        their values, so switching back restores them."""
+        method = self.cb_method.currentData()
+        sharp = method == "sharp"
+        inpaint = method in S.INPAINT_METHODS
+        for w in (self.cb_model, self.cb_res):
+            self._set_row_visible(w, not sharp)
+        self.ck_tta.setVisible(not sharp)
+        self._set_row_visible(self.cb_sharp, sharp)
+        self.ck_sharp_stab.setVisible(sharp)
+        self.ck_sharp_pipe.setVisible(sharp)
+        self._set_row_visible(self.sl_inpaint, inpaint)
+        self.lbl_method_settings.setVisible(sharp or inpaint)
+        self._update_aa()
         self.cb_method.setToolTip(
             "SHARP (Apple): turns each picture into a 3D scene of Gaussian splats and films it with two virtual "
             "cameras — real geometry instead of shifted pixels. Works on images and videos (videos frame by frame, which is slow — try Conversion preview first). Uses 3D strength and Screen plane. "
@@ -3187,7 +3245,8 @@ class MainWindow(QMainWindow):
             ok = is_depth_aa_supported(self.cb_model.currentData())
         except Exception:
             ok = False
-        self.ck_aa.setEnabled(ok)
+        sharp = hasattr(self, "cb_method") and self.cb_method.currentData() == "sharp"
+        self.ck_aa.setVisible(ok and not sharp)
 
     # ---------- current phase
     def _set_phase(self, phase, detail=None, active=True):
