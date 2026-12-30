@@ -54,15 +54,15 @@ def list_gpus():
     gpus = []
     try:
         if torch.cuda.is_available():
+            # e.g. "NVIDIA RTX A4000 (16GB) - cu126"; flavor is the PyTorch
+            # CUDA build actually installed (cu126 keeps Pascal/P100 usable).
+            flavor = torch.__version__.partition("+")[2] or f"cu{torch.version.cuda.replace('.', '')}"
             for i in range(torch.cuda.device_count()):
                 p = torch.cuda.get_device_properties(i)
                 note = ""
-                if p.major < 7:
-                    # Pascal (P100/GTX 10): needs cu126 build; BF16 models fall back to FP32
-                    note = " · Pascal: cu126 build, no BF16"
-                    if not any(a.endswith(f"sm_{p.major}{p.minor}") for a in torch.cuda.get_arch_list()):
-                        note = " · Pascal: NOT supported by this PyTorch build (needs cu126 install)"
-                gpus.append((i, f"GPU {i}: {p.name} ({p.total_memory / 1024**3:.0f} GB){note}"))
+                if not any(a.endswith(f"sm_{p.major}{p.minor}") for a in torch.cuda.get_arch_list()):
+                    note = " - NOT supported by this PyTorch build"
+                gpus.append((i, f"{p.name} ({p.total_memory / 1024**3:.0f}GB) - {flavor}{note}"))
     except Exception:
         pass
     gpus.append((-1, "CPU (very slow)"))
