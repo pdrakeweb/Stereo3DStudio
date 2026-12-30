@@ -179,6 +179,8 @@ DEFAULTS = {
     "sharp_render": 720,            # SHARP on video: render the eyes at most this tall (0 = processing size)
     "max_workers": 0,
     "cuda_stream": False,
+    "multi_gpu": False,             # split one video across all GPUs at scene boundaries, then re-stitch
+    "multi_gpu_segment_sec": 45,    # target segment length; long scenes are subdivided to about this
     # job
     "output_dir": "",
     "recursive": False,
