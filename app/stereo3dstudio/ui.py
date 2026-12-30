@@ -2245,12 +2245,17 @@ class MainWindow(QMainWindow):
         self.cb_preset = QComboBox()
         self.cb_preset.setMinimumWidth(120)
         self.cb_preset.activated.connect(self._on_preset)
-        b_save = QPushButton("Save as…")
+        b_save = QPushButton("Save")
+        b_save.setToolTip("Overwrite the selected preset with the current settings")
         b_save.clicked.connect(self.save_preset)
+        b_save_as = QPushButton("Save As…")
+        b_save_as.setToolTip("Save the current settings as a new preset")
+        b_save_as.clicked.connect(self.save_preset_as)
         b_del = QPushButton("Delete")
         b_del.clicked.connect(self.delete_preset)
         prs.addWidget(self.cb_preset, 1)
         prs.addWidget(b_save)
+        prs.addWidget(b_save_as)
         prs.addWidget(b_del)
         rl.addLayout(prs)
         tabs = QTabWidget()
@@ -2912,13 +2917,34 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, f"Could not load preset:\n{e}")
 
     def save_preset(self):
-        name, ok = QInputDialog.getText(self, "Save preset", "Preset name:")
+        """Save: overwrite the selected user preset with current settings."""
+        name = self.cb_preset.currentData()
+        if not name or name in S.BUILTIN_PRESETS:
+            QMessageBox.information(self, APP_NAME,
+                                    "Select one of your own presets to overwrite with Save, "
+                                    "or use Save As… to create a new preset.")
+            return
+        saved = S.save_preset(name, self.collect())
+        self._refresh_presets(select=saved)
+        self.append_log(f"Preset saved: {saved}")
+
+    def save_preset_as(self):
+        """Save As: save current settings under a (new) name."""
+        current = self.cb_preset.currentData()
+        prefill = current if current and current not in S.BUILTIN_PRESETS else ""
+        name, ok = QInputDialog.getText(self, "Save preset as", "Preset name:", text=prefill)
         if ok and name.strip():
-            if name.strip() in S.BUILTIN_PRESETS:
+            name = name.strip()
+            if name in S.BUILTIN_PRESETS:
                 QMessageBox.information(self, APP_NAME, "That name is used by a built-in preset. Pick another.")
                 return
-            saved = S.save_preset(name.strip(), self.collect())
+            if name in S.list_user_presets() and name != current:
+                if QMessageBox.question(self, APP_NAME, f"Overwrite the existing preset “{name}”?",
+                                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    return
+            saved = S.save_preset(name, self.collect())
             self._refresh_presets(select=saved)
+            self.append_log(f"Preset saved: {saved}")
 
     def delete_preset(self):
         name = self.cb_preset.currentData()
