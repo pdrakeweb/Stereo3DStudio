@@ -164,6 +164,9 @@ def process_video(
     inference_mode: bool = True,
     hwaccel: str | None = None,
     disable_software_fallback: bool = False,
+    frame_start=None,
+    frame_end=None,
+    drop_audio=False,
 ):
     with torch.inference_mode(inference_mode):
         _process_video(
@@ -181,6 +184,9 @@ def process_video(
             device=device,
             hwaccel=hwaccel,
             disable_software_fallback=disable_software_fallback,
+            frame_start=frame_start,
+            frame_end=frame_end,
+            drop_audio=drop_audio,
         )
 
 
@@ -209,6 +215,9 @@ def _process_video(
     device: str | torch.device,
     hwaccel: str | None,
     disable_software_fallback: bool,
+    frame_start=None,
+    frame_end=None,
+    drop_audio=False,
 ):
     if isinstance(start_time, str):
         start_time = parse_time(start_time)
@@ -237,7 +246,7 @@ def _process_video(
     video_input_stream.thread_type = "AUTO"
     # _print_len(video_input_stream)
     audio_input_stream = audio_output_stream = None
-    if len(input_container.streams.audio) > 0:
+    if not drop_audio and len(input_container.streams.audio) > 0:
         # has audio stream
         audio_input_stream = input_container.streams.audio[0]
 
@@ -316,18 +325,56 @@ def _process_video(
         start_time=start_time,
         end_time=end_time,
     )
+    if frame_start is not None and frame_end is not None:
+        total = max(0, frame_end - frame_start)
     pbar = tqdm_fn(desc=desc, total=total, ncols=ncols)
     streams = [s for s in [video_input_stream, audio_input_stream] if s is not None]
 
     enable_gc_collect = hwaccel in {"cuda"}
     frame_count = 0
     GC_INTERVAL = 32
+    # Multi-GPU segment range: output frames are in input order, one per
+    # input frame, and the FPS filter stamps the first frame fed to the
+    # callback with its global output index (pts). Counting emitted frames
+    # from that base gives each output frame's global index; frames outside
+    # [frame_start, frame_end) are processed (warmup priming) but not encoded.
+    out_index = [None]
+
+    def note_input_frame(frame):
+        if out_index[0] is None and frame is not None:
+            pts = getattr(frame, "pts", None)
+            out_index[0] = int(pts) if pts is not None else (frame_start or 0)
+
+    def encode_frame(new_frame):
+        nonlocal uninitialized
+        idx = out_index[0] if out_index[0] is not None else (frame_start or 0)
+        out_index[0] = idx + 1
+        if frame_start is not None and idx < frame_start:
+            return
+        if frame_end is not None and idx >= frame_end:
+            return
+        ref_frame = output_reformatter(new_frame)
+        if uninitialized:
+            set_output_size_and_flash(output_container, video_output_stream, ref_frame, unmux_packets)
+            uninitialized = False
+        enc_packets = video_output_stream.encode(ref_frame)
+        if enc_packets:
+            output_container.mux(enc_packets)
+        pbar.update(1)
+
     try:
         for packet in input_container.demux(streams):
             if _stopped(stop_event):
                 break
-            if packet.pts is not None:
-                if end_time is not None and packet.stream.type == "video" and end_time < packet.pts * packet.time_base:
+            if packet.pts is not None and packet.stream.type == "video":
+                # Break on DTS, not PTS: packets arrive in decode order, so
+                # PTS jumps ahead over B-frames that have not arrived yet;
+                # breaking on PTS silently drops those frames.
+                pkt_ts = packet.dts if packet.dts is not None else packet.pts
+                if end_time is not None and end_time < pkt_ts * packet.time_base:
+                    break
+                if frame_end is not None and \
+                        (frame_end + 2) / float(output_fps) + 0.5 < pkt_ts * packet.time_base:
                     break
             if packet.stream.type == "video":
                 for frame in safe_decode(packet, strict=disable_software_fallback):
@@ -338,20 +385,11 @@ def _process_video(
                             break
                         if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
                             gc.collect()
+                        note_input_frame(out_frame)
                         for new_frame in get_new_frames(frame_callback(out_frame)):
                             if _stopped(stop_event):
                                 break
-                            reformatted_frame = output_reformatter(new_frame)
-                            if uninitialized:
-                                set_output_size_and_flash(
-                                    output_container, video_output_stream, reformatted_frame, unmux_packets
-                                )
-                                uninitialized = False
-                            # print(video_input_stream.format, new_frame.format, reformatted_frame.format)
-                            enc_packets = video_output_stream.encode(reformatted_frame)
-                            if enc_packets:
-                                output_container.mux(enc_packets)
-                            pbar.update(1)
+                            encode_frame(new_frame)
             elif packet.stream.type == "audio":
                 assert isinstance(audio_output_stream, av.AudioStream)
                 if packet.dts is not None:
@@ -382,32 +420,16 @@ def _process_video(
             pass
         else:
             for out_frame in video_preprocessor.flush():
+                note_input_frame(out_frame)
                 for new_frame in get_new_frames(frame_callback(out_frame)):
                     if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
                         gc.collect()
-
-                    ref_frame = output_reformatter(new_frame)
-                    if uninitialized:
-                        set_output_size_and_flash(output_container, video_output_stream, ref_frame, unmux_packets)
-                        uninitialized = False
-
-                    enc_packets = video_output_stream.encode(ref_frame)
-                    if enc_packets:
-                        output_container.mux(enc_packets)
-                    pbar.update(1)
+                    encode_frame(new_frame)
 
             for new_frame in get_new_frames(frame_callback(None)):
                 if enable_gc_collect and (frame_count := frame_count + 1) % GC_INTERVAL == 0:
                     gc.collect()
-
-                ref_frame = output_reformatter(new_frame)
-                if uninitialized:
-                    set_output_size_and_flash(output_container, video_output_stream, ref_frame, unmux_packets)
-                    uninitialized = False
-                enc_packets = video_output_stream.encode(ref_frame)
-                if enc_packets:
-                    output_container.mux(enc_packets)
-                pbar.update(1)
+                encode_frame(new_frame)
 
             enc_packets = video_output_stream.encode(None)
             if enc_packets:
