@@ -56,7 +56,13 @@ def list_gpus():
         if torch.cuda.is_available():
             for i in range(torch.cuda.device_count()):
                 p = torch.cuda.get_device_properties(i)
-                gpus.append((i, f"GPU {i}: {p.name} ({p.total_memory / 1024**3:.0f} GB)"))
+                note = ""
+                if p.major < 7:
+                    # Pascal (P100/GTX 10): needs cu126 build; BF16 models fall back to FP32
+                    note = " · Pascal: cu126 build, no BF16"
+                    if not any(a.endswith(f"sm_{p.major}{p.minor}") for a in torch.cuda.get_arch_list()):
+                        note = " · Pascal: NOT supported by this PyTorch build (needs cu126 install)"
+                gpus.append((i, f"GPU {i}: {p.name} ({p.total_memory / 1024**3:.0f} GB){note}"))
     except Exception:
         pass
     gpus.append((-1, "CPU (very slow)"))
