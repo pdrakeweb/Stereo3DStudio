@@ -92,6 +92,7 @@ QScrollBar::handle:vertical {{ background: #3e3e46; border-radius: 4px; min-heig
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QWidget#form, QWidget#formvp {{ background: {CARD}; }}
 QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 0; border: none; }}
+QSpinBox#slidervalue, QDoubleSpinBox#slidervalue {{ font-weight: 700; border: 1px solid #4a4a52; }}
 QToolTip {{ background: {ROW}; color: {TXT}; border: none; padding: 6px; }}
 """
 
@@ -937,8 +938,10 @@ class ScrubView(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAlignment(Qt.AlignCenter)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.setFixedSize(384, 216)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setMinimumSize(160, 90)
+        self.setMaximumSize(320, 180)
+        self.resize(256, 144)
         self.setStyleSheet("background:#141417;border-radius:8px;color:#8c8c96;")
         self.setToolTip("2D view of the source at the playhead — move the Preview slider to look through the video")
         self._img = None
@@ -1115,31 +1118,78 @@ class StreamToSignal:
 
 
 class SliderSpin(QWidget):
-    """Slider + numeric box, kept in sync."""
+    """Slider + numeric box, kept in sync, with the current value shown prominently
+    in the box and the range endpoints labelled under the slider ends.
 
-    def __init__(self, lo, hi, step, decimals=2, tip=""):
+    invert=True flips the slider direction (right = low value) for settings where
+    a lower number is better, e.g. CRF: dragging right then means better quality
+    while the box still shows the true CRF value. left_label/right_label override
+    the numeric endpoint labels."""
+
+    def __init__(self, lo, hi, step, decimals=2, tip="", invert=False,
+                 left_label=None, right_label=None):
         super().__init__()
+        self.lo, self.hi, self.decimals, self.invert = lo, hi, decimals, invert
         self.scale = 10 ** decimals
-        lay = QHBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(1)
+        lay = QHBoxLayout()
         lay.setContentsMargins(0, 0, 0, 0)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(int(lo * self.scale), int(hi * self.scale))
+        self.slider.setTickPosition(QSlider.TicksBelow)
+        self.slider.setTickInterval(max(1, int(round((hi - lo) * self.scale / 10))))
         self.spin = QDoubleSpinBox() if decimals else QSpinBox()
         self.spin.setRange(lo, hi)
         self.spin.setSingleStep(step)
         if decimals:
             self.spin.setDecimals(decimals)
-        self.spin.setFixedWidth(72)
+        self.spin.setFixedWidth(76)
+        self.slider.setMinimumWidth(64)
+        self.slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.spin.setAlignment(Qt.AlignCenter)
+        self.spin.setObjectName("slidervalue")
+        self.spin.setToolTip("Current value \u2014 type a number or drag the slider")
         lay.addWidget(self.slider, 1)
         lay.addWidget(self.spin)
-        self.slider.valueChanged.connect(lambda v: self.spin.setValue(v / self.scale if decimals else v))
+        outer.addLayout(lay)
+        ends = QHBoxLayout()
+        ends.setContentsMargins(0, 0, 0, 0)
+        left_val, right_val = (hi, lo) if invert else (lo, hi)
+        self.lbl_lo = QLabel(left_label if left_label is not None else self._fmt(left_val))
+        self.lbl_hi = QLabel(right_label if right_label is not None else self._fmt(right_val))
+        for lbl in (self.lbl_lo, self.lbl_hi):
+            lbl.setObjectName("muted")
+            lbl.setStyleSheet("font-size: 8pt;")
+        self.lbl_hi.setAlignment(Qt.AlignRight)
+        ends.addWidget(self.lbl_lo)
+        ends.addStretch(1)
+        ends.addWidget(self.lbl_hi)
+        spacer = QWidget()
+        spacer.setFixedWidth(76 + lay.spacing())
+        ends.addWidget(spacer)
+        outer.addLayout(ends)
+        self.slider.valueChanged.connect(self._slider_changed)
         self.spin.valueChanged.connect(lambda v: self._sync_slider(v))
         if tip:
             self.setToolTip(tip)
+        self._sync_slider(self.spin.value())
+
+    def _fmt(self, v):
+        return f"{v:.{self.decimals}f}" if self.decimals else f"{int(v)}"
+
+    def _slider_changed(self, v):
+        raw = v / self.scale if self.decimals else v
+        if self.invert:
+            raw = self.lo + self.hi - raw
+        self.spin.setValue(raw)
 
     def _sync_slider(self, v):
+        raw = self.lo + self.hi - v if self.invert else v
         self.slider.blockSignals(True)
-        self.slider.setValue(int(round(v * self.scale)))
+        self.slider.setValue(int(round(raw * self.scale)))
         self.slider.blockSignals(False)
 
     def value(self):
@@ -1746,7 +1796,7 @@ class AboutDialog(QDialog):
 # ---------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
     COL_NAME, COL_TYPE, COL_STATUS, COL_INFO, COL_X = range(5)
-    THUMB = QSize(80, 45)
+    THUMB = QSize(64, 36)
 
     def __init__(self, icon_path=None, log_path=None):
         super().__init__()
@@ -1755,7 +1805,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {VERSION}")
         if icon_path and path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
-        self.resize(1460, 920)
+        self.setMinimumSize(1024, 640)
+        _scr = QApplication.primaryScreen()
+        _avail = _scr.availableGeometry() if _scr else None
+        if _avail:
+            self.resize(min(1460, int(_avail.width() * 0.96)), min(920, int(_avail.height() * 0.94)))
+        else:
+            self.resize(1280, 800)
         self.setAcceptDrops(True)
 
         self.bridge = Bridge()
@@ -1823,7 +1879,7 @@ class MainWindow(QMainWindow):
         # ================= sidebar
         side = QWidget()
         side.setObjectName("side")
-        side.setFixedWidth(220)
+        side.setFixedWidth(180)
         sl = QVBoxLayout(side)
         sl.setContentsMargins(18, 26, 18, 22)
         sl.setSpacing(4)
@@ -1885,8 +1941,8 @@ class MainWindow(QMainWindow):
         content = QWidget()
         content.setObjectName("content")
         outer = QVBoxLayout(content)
-        outer.setContentsMargins(30, 24, 30, 24)
-        outer.setSpacing(18)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(12)
         rootl.addWidget(content, 1)
 
         head = QHBoxLayout()
@@ -1906,15 +1962,23 @@ class MainWindow(QMainWindow):
         head.addWidget(chip, 0, Qt.AlignTop)
         outer.addLayout(head)
 
-        body = QHBoxLayout()
-        body.setSpacing(18)
-        outer.addLayout(body, 1)
-        leftc = QVBoxLayout()
-        leftc.setSpacing(18)
-        rightc = QVBoxLayout()
-        rightc.setSpacing(18)
-        body.addLayout(leftc, 3)
-        body.addLayout(rightc, 2)
+        body = QSplitter(Qt.Horizontal)
+        body.setHandleWidth(8)
+        body.setChildrenCollapsible(False)
+        outer.addWidget(body, 1)
+        leftw = QWidget(); leftw.setMinimumWidth(430)
+        rightw = QWidget(); rightw.setMinimumWidth(320)
+        leftc = QVBoxLayout(leftw)
+        leftc.setContentsMargins(0, 0, 0, 0)
+        leftc.setSpacing(12)
+        rightc = QVBoxLayout(rightw)
+        rightc.setContentsMargins(0, 0, 0, 0)
+        rightc.setSpacing(12)
+        body.addWidget(leftw)
+        body.addWidget(rightw)
+        body.setStretchFactor(0, 3)
+        body.setStretchFactor(1, 2)
+        body.setSizes([760, 500])
 
         # ----- queue card
         qc = card()
@@ -1925,7 +1989,7 @@ class MainWindow(QMainWindow):
         h.setObjectName("h2")
         top.addWidget(h)
         top.addStretch(1)
-        self.ck_auto_drop = QCheckBox("Auto-convert dropped videos")
+        self.ck_auto_drop = QCheckBox("Auto-convert drops")
         self.ck_auto_drop.setToolTip("Videos you drag into the queue start converting straight away with the current "
                                      "settings. If a conversion is already running, they join the end of it.")
         top.addWidget(self.ck_auto_drop)
@@ -1950,12 +2014,15 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
         for c in (1, 2):
             hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(3, QHeaderView.Interactive)
-        self.table.setColumnWidth(3, 170)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
         hh.setSectionResizeMode(4, QHeaderView.Fixed)
-        self.table.setColumnWidth(4, 44)
+        self.table.setColumnWidth(4, 36)
+        self.table.setMinimumWidth(0)
+        self.table.setTextElideMode(Qt.ElideRight)
+        self.table.setWordWrap(False)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(58)
+        self.table.verticalHeader().setDefaultSectionSize(48)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
@@ -2001,7 +2068,7 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._tick_elapsed)
         sg.setColumnStretch(1, 1)
-        sg.setColumnMinimumWidth(0, 130)
+        sg.setColumnMinimumWidth(0, 110)
         stats.addWidget(sc, 1)
 
         gc = card()
@@ -2112,7 +2179,7 @@ class MainWindow(QMainWindow):
         self.btn_delete_moment.setEnabled(False)
         self.btn_delete_moment.clicked.connect(self.timeline.delete_selected)
         self.timeline.selection_changed.connect(self.btn_delete_moment.setEnabled)
-        self.ck_moments_all = QCheckBox("All videos in the queue")
+        self.ck_moments_all = QCheckBox("All videos")
         self.ck_moments_all.setToolTip("Convert the same moments of every video in the queue "
                                        "(moments past a video's end are skipped)")
         self.ck_moments_all.toggled.connect(lambda *_: self._update_buttons())
@@ -2176,7 +2243,7 @@ class MainWindow(QMainWindow):
         rl.addWidget(h)
         prs = QHBoxLayout()
         self.cb_preset = QComboBox()
-        self.cb_preset.setMinimumWidth(160)
+        self.cb_preset.setMinimumWidth(120)
         self.cb_preset.activated.connect(self._on_preset)
         b_save = QPushButton("Save as…")
         b_save.clicked.connect(self.save_preset)
@@ -2195,6 +2262,12 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._tab_title(), "Title")
         rl.addWidget(tabs, 1)
         rightc.addWidget(right, 1)
+
+        for _sig in (self.sp_crf.spin.valueChanged, self.cb_codec.currentIndexChanged,
+                     self.cb_layout.currentIndexChanged, self.cb_maxh.currentIndexChanged,
+                     self.sp_fps.valueChanged, self.ck_srcfps.toggled):
+            _sig.connect(lambda *_: self._update_estimate())
+        self._update_estimate()
 
         # ----- action card
         ac = card()
@@ -2231,6 +2304,8 @@ class MainWindow(QMainWindow):
         g.setHorizontalSpacing(12)
         g.setColumnStretch(1, 1)
         scroll = QScrollArea()
+        scroll.setMinimumWidth(0)
+        w.setMinimumWidth(0)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(w)
@@ -2240,10 +2315,13 @@ class MainWindow(QMainWindow):
     def _row(self, g, label, widget, tip=""):
         if isinstance(widget, QComboBox):
             widget.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            widget.setMinimumContentsLength(12)
-            widget.view().setMinimumWidth(320)
+            widget.setMinimumContentsLength(8)
+            widget.view().setMinimumWidth(240)
+            widget.setMinimumWidth(0)
         r = g.rowCount()
         lbl = QLabel(label)
+        lbl.setWordWrap(True)
+        lbl.setMaximumWidth(118)
         if tip:
             lbl.setToolTip(tip)
             widget.setToolTip(tip)
@@ -2317,7 +2395,15 @@ class MainWindow(QMainWindow):
         nv = E.nvenc_available()
         for c in S.CODECS:
             self.cb_codec.addItem(c + ("" if (not c.endswith("nvenc") or nv) else "  (not available)"), c)
-        self.sp_crf = self._row(g, "Quality (CRF)", SliderSpin(0, 51, 1, 0), "Lower = better quality, bigger file. 16–22 is typical.")
+        self.sp_crf = self._row(g, "Quality (CRF)",
+                                SliderSpin(0, 51, 1, 0, invert=True,
+                                           left_label="51 \u00b7 smaller file",
+                                           right_label="0 \u00b7 best quality"),
+                                "Right = better quality. CRF is inverse: lower CRF = better quality, bigger file. 16\u201322 is typical.")
+        self.lbl_est = QLabel("")
+        self.lbl_est.setObjectName("muted")
+        self.lbl_est.setWordWrap(True)
+        g.addWidget(self.lbl_est, g.rowCount(), 0, 1, 2)
         self.cb_enc = self._row(g, "Encoder preset", QComboBox(), "x264/x265: ultrafast…veryslow. NVENC: p1 (fast) … p7 (best).")
         self.cb_enc.addItems(S.PRESETS_ENC)
         self.cb_pix = self._row(g, "Pixel format", QComboBox())
@@ -2437,7 +2523,9 @@ class MainWindow(QMainWindow):
             sp.setSingleStep(0.5)
 
         self.title_preview = QLabel()
-        self.title_preview.setMinimumHeight(150)
+        self.title_preview.setMinimumHeight(110)
+        self.title_preview.setMinimumWidth(0)
+        self.title_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title_preview.setAlignment(Qt.AlignCenter)
         g.addWidget(section("Preview (one eye)"), g.rowCount(), 0, 1, 2)
         g.addWidget(self.title_preview, g.rowCount(), 0, 1, 2)
@@ -3043,6 +3131,19 @@ class MainWindow(QMainWindow):
         self._dur = 0.0
         if r >= 0 and self.items[r]["type"] == "Video":
             self._dur = E.video_duration(self.items[r]["path"])
+        self._src_w = self._src_h = 0
+        self._src_fps = 0.0
+        if r >= 0 and self.items[r]["type"] == "Video":
+            try:
+                import av as _av
+                with _av.open(self.items[r]["path"]) as _c:
+                    _st = _c.streams.video[0]
+                    self._src_w, self._src_h = int(_st.width), int(_st.height)
+                    _fr = _st.average_rate or _st.base_rate
+                    self._src_fps = float(_fr) if _fr else 0.0
+            except Exception:
+                pass
+        self._update_estimate()
         self.preview_time.setEnabled(self._dur > 0)
         self._preview_time_label()
         self.timeline.set_video(self.items[r]["path"] if self._dur > 0 else None, self._dur)
@@ -3057,6 +3158,59 @@ class MainWindow(QMainWindow):
             self.lbl_ptime.setText(f"{h}:{mm:02d}:{sec:05.2f}" if h else f"{mm}:{sec:05.2f}")
         else:
             self.lbl_ptime.setText("—")
+
+    def _update_estimate(self):
+        """Rough output-size estimate from CRF, codec, layout, processing size,
+        fps and the selected video's duration. Content-dependent: treat as
+        an order-of-magnitude guide, shown as a range."""
+        lbl = getattr(self, "lbl_est", None)
+        if lbl is None:
+            return
+        try:
+            crf = int(self.sp_crf.value())
+            codec = str(self.cb_codec.currentData() or "")
+            layout = self.cb_layout.currentText()
+            maxh = int(self.cb_maxh.currentData() or 0)
+            src_w = getattr(self, "_src_w", 0) or 1920
+            src_h = getattr(self, "_src_h", 0) or 1080
+            h = min(src_h, maxh) if maxh else src_h
+            w = max(2, round(src_w * h / max(1, src_h)))
+            factor = 1.0
+            if layout.startswith(("Full SBS", "Cross", "RGB + Depth")):
+                factor = 2.0
+            elif layout.startswith("Full Top"):
+                factor = 2.0
+            elif layout.startswith("VR180"):
+                factor = 8.0
+            fps = getattr(self, "_src_fps", 0) or 30.0
+            if not self.ck_srcfps.isChecked():
+                fps = min(fps, float(self.sp_fps.value() or fps))
+            dur = getattr(self, "_dur", 0) or 0
+            if codec in ("utvideo", "ffv1"):
+                mbps = w * h * factor * fps * 12 / 1e6   # ~lossless, very rough
+                note = "lossless codec"
+            else:
+                bpp = 0.15 * (2 ** ((20 - crf) / 6.0))   # x264 CRF20 baseline; +/-6 CRF ~ x2 size
+                if "265" in codec or "hevc" in codec:
+                    bpp *= 0.65
+                elif "nvenc" in codec:
+                    bpp *= 1.3
+                mbps = w * h * factor * fps * bpp / 1e6
+                note = f"CRF {crf}"
+            def fmt_mb(mb):
+                return f"{mb/1024:.2f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+            per_min = mbps * 60 / 8
+            if dur > 0:
+                total = mbps * dur / 8
+                lbl.setText(f"Est. ({note}, {w}x{h}, {fps:.2f} fps): "
+                            f"~{fmt_mb(total*0.6)}\u2013{fmt_mb(total*1.6)} for selected "
+                            f"{int(dur//60)}:{int(dur%60):02d}  (~{fmt_mb(per_min)}/min, rough)")
+            else:
+                lbl.setText(f"Est. ({note}, {w}x{h}, {fps:.0f} fps): "
+                            f"~{fmt_mb(per_min*0.6)}\u2013{fmt_mb(per_min*1.6)}/min "
+                            f"(select a video for a total; rough)")
+        except Exception:
+            lbl.setText("")
 
     def choose_output(self):
         d = QFileDialog.getExistingDirectory(self, "Output folder", self.ed_out.text())
