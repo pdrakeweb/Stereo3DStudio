@@ -215,7 +215,10 @@ def make_video_codec_option(args, input_path=None):
             options["rc"] = "constqp"
             options["qp"] = str(args.crf)
             if torch.cuda.is_available() and args.gpu[0] >= 0:
-                options["gpu"] = str(args.gpu[0])
+                # encode_gpu may differ from the compute GPU when its NVENC
+                # block cannot handle the output (e.g. P100 compute, A4000
+                # encode for >4096-wide Full SBS).
+                options["gpu"] = str(getattr(args, "encode_gpu", args.gpu[0]))
     elif args.video_codec in {"h264_qsv", "hevc_qsv"}:
         options = {"preset": args.preset, "crf": str(args.crf), "global_quality": str(args.crf)}
     elif args.video_codec == "libopenh264":
