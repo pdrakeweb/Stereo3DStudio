@@ -346,7 +346,7 @@ class MomentTimeline(QWidget):
     history_changed = Signal(bool, bool)    # can undo, can redo
     _thumbs_ready = Signal(int, object)     # generation, [QImage]
 
-    STRIP_H, TAB_H, RULER_H, EDGE = 54, 18, 18, 9
+    STRIP_H, TAB_H, RULER_H, EDGE = 66, 20, 18, 9
     SMALL_W = 30                            # narrower than this: the resize arrows sit outside the box
     HANDLE = 13                             # width of an outside arrow handle
     PAD = 6                                 # gap between a small moment and its outside arrows
@@ -355,7 +355,7 @@ class MomentTimeline(QWidget):
     SNAP = 10                               # moment ends snap to the playhead within this many pixels
     HISTORY = 100
     MIN_SPAN = 2.0                          # most zoomed-in view, seconds
-    GREEN, GREEN_FILL = "#1e8a46", (22, 110, 56, 135)
+    GREEN, GREEN_FILL = "#1e8a46", (22, 110, 56, 170)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -665,7 +665,7 @@ class MomentTimeline(QWidget):
                     w, h = pm.width() * sc, pm.height() * sc
                     p.drawPixmap(QRectF(cell.center().x() - w / 2, cell.center().y() - h / 2, w, h), pm,
                                  QRectF(pm.rect()))
-            p.fillRect(r, QColor(0, 0, 0, 90))
+            p.fillRect(r, QColor(0, 0, 0, 130))   # dim the frames so moments/controls read over them
             p.restore()
         f = p.font()
         f.setPointSizeF(8.5)
@@ -680,7 +680,7 @@ class MomentTimeline(QWidget):
             small = box.width() < self.SMALL_W
             sel = i == self.selected
             p.setPen(QPen(QColor("#7dffa8" if sel else self.GREEN), 3 if sel else 2))
-            p.setBrush(QColor(*self.GREEN_FILL[:3], 175 if sel else self.GREEN_FILL[3]))
+            p.setBrush(QColor(*self.GREEN_FILL[:3], 205 if sel else self.GREEN_FILL[3]))
             p.drawRoundedRect(box, 3, 3)
             cy, s = box.center().y(), 5.0
             if small:                                    # arrows just outside a small box
@@ -1216,6 +1216,141 @@ def pil_to_qpixmap(im):
 
 
 # ---------------------------------------------------------------- preview
+class ZoomView(QScrollArea):
+    """Image view with Fit / 100% (1 image pixel per screen pixel) / wheel zoom and drag pan.
+    Double-click toggles Fit <-> 100%. zoom is None in Fit mode, else a scale factor."""
+    zoom_changed = Signal(float, bool)          # (effective scale, fit_mode)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(False)
+        self.setAlignment(Qt.AlignCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setStyleSheet("background:#141417;border-radius:6px;")
+        self.setMinimumSize(160, 90)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)   # picture never sizes the window
+        self.setToolTip("Mouse wheel zooms · drag pans · double-click toggles Fit / 100%")
+        self.label = QLabel()
+        self.label.setAlignment(Qt.AlignCenter)
+        self.label.installEventFilter(self)
+        self.setWidget(self.label)
+        self.pm = None
+        self.zoom = None                        # None = Fit
+        self._drag = None
+
+    # -- state
+    def fit_mode(self):
+        return self.zoom is None
+
+    def scale(self):
+        if self.pm is None or self.pm.isNull():
+            return 1.0
+        if self.zoom is not None:
+            return self.zoom
+        vp = self.viewport().size()
+        return min(vp.width() / max(1, self.pm.width()), vp.height() / max(1, self.pm.height()))
+
+    def set_pixmap(self, pm):
+        frac = self._center_fraction()
+        self.pm = pm
+        self._apply(frac)
+
+    def set_fit(self):
+        self.zoom = None
+        self._apply()
+
+    def set_zoom(self, z, anchor=None):
+        """anchor: viewport point (QPoint) to keep stationary; default viewport centre."""
+        if self.pm is None:
+            return
+        frac = self._fraction_at(anchor) if anchor is not None else self._center_fraction()
+        self.zoom = max(0.02, min(8.0, float(z)))
+        self._apply(frac, anchor)
+
+    def zoom_step(self, factor, anchor=None):
+        self.set_zoom(self.scale() * factor, anchor)
+
+    # -- geometry helpers
+    def _center_fraction(self):
+        vp = self.viewport().size()
+        return self._fraction_at(QPoint(vp.width() // 2, vp.height() // 2))
+
+    def _fraction_at(self, pt):
+        cw, ch = max(1, self.label.width()), max(1, self.label.height())
+        return ((self.horizontalScrollBar().value() + pt.x()) / cw,
+                (self.verticalScrollBar().value() + pt.y()) / ch)
+
+    def _apply(self, frac=None, anchor=None):
+        if self.pm is None or self.pm.isNull():
+            return
+        z = self.scale()
+        w = max(1, round(self.pm.width() * z))
+        h = max(1, round(self.pm.height() * z))
+        if z == 1.0:
+            shown = self.pm                     # true 100%: no resampling at all
+        else:
+            mode = Qt.SmoothTransformation if z < 1.0 else Qt.FastTransformation
+            shown = self.pm.scaled(w, h, Qt.IgnoreAspectRatio, mode)
+        self.label.setPixmap(shown)
+        self.label.resize(w, h)
+        if frac is not None:
+            vp = self.viewport().size()
+            ax = anchor.x() if anchor is not None else vp.width() // 2
+            ay = anchor.y() if anchor is not None else vp.height() // 2
+            self.horizontalScrollBar().setValue(round(frac[0] * w - ax))
+            self.verticalScrollBar().setValue(round(frac[1] * h - ay))
+        vp = self.viewport().size()
+        pannable = w > vp.width() or h > vp.height()
+        self.label.setCursor(Qt.OpenHandCursor if pannable else Qt.ArrowCursor)
+        self.zoom_changed.emit(z, self.fit_mode())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.fit_mode():
+            self._apply()
+
+    # -- mouse: wheel zoom, drag pan, double-click Fit <-> 100%
+    def wheelEvent(self, e):
+        if self.pm is None:
+            return super().wheelEvent(e)
+        step = 1.25 if e.angleDelta().y() > 0 else 1 / 1.25
+        self.zoom_step(step, e.position().toPoint())
+        e.accept()
+
+    def eventFilter(self, obj, e):
+        from PySide6.QtCore import QEvent
+        if obj is getattr(self, "label", None) and getattr(self, "pm", None) is not None:
+            if e.type() == QEvent.Wheel:
+                step = 1.25 if e.angleDelta().y() > 0 else 1 / 1.25
+                anchor = self.label.mapTo(self.viewport(), e.position().toPoint())
+                self.zoom_step(step, anchor)
+                return True
+            if e.type() == QEvent.MouseButtonDblClick and e.button() == Qt.LeftButton:
+                anchor = self.label.mapTo(self.viewport(), e.position().toPoint())
+                if self.fit_mode() or abs(self.scale() - 1.0) > 0.001:
+                    self.set_zoom(1.0, anchor)
+                else:
+                    self.set_fit()
+                return True
+            if e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
+                self._drag = (e.globalPosition().toPoint(),
+                              self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+                self.label.setCursor(Qt.ClosedHandCursor)
+                return True
+            if e.type() == QEvent.MouseMove and self._drag is not None:
+                start, sx, sy = self._drag
+                d = e.globalPosition().toPoint() - start
+                self.horizontalScrollBar().setValue(sx - d.x())
+                self.verticalScrollBar().setValue(sy - d.y())
+                return True
+            if e.type() == QEvent.MouseButtonRelease and e.button() == Qt.LeftButton:
+                self._drag = None
+                self._apply()                   # restore cursor for the current zoom
+                return True
+        return super().eventFilter(obj, e)
+
+
 class PreviewDialog(QDialog):
     """Preview frame window: same rules as Live view — opens small and fitted to the picture, can be made much
     smaller, has a size grip, and stays open (Preview frame again just shows the new frame in it)."""
@@ -1237,12 +1372,35 @@ class PreviewDialog(QDialog):
         self.cb_mode.setToolTip("Wiggle flips the eyes rapidly so you can judge depth on a 2D screen")
         self.cb_mode.currentIndexChanged.connect(lambda *_: self.render())
         bar.addWidget(self.cb_mode, 1)
+        self.btn_fit = QPushButton("Fit")
+        self.btn_fit.setCheckable(True)
+        self.btn_fit.setToolTip("Fit the whole frame in the window")
+        self.btn_100 = QPushButton("100%")
+        self.btn_100.setCheckable(True)
+        self.btn_100.setToolTip("Actual pixels: 1 image pixel per screen pixel. Drag to pan, "
+                                "mouse wheel zooms, double-click toggles Fit / 100%")
+        btn_out = QPushButton("−")
+        btn_out.setToolTip("Zoom out")
+        btn_in = QPushButton("+")
+        btn_in.setToolTip("Zoom in")
+        for b in (btn_out, btn_in):
+            b.setFixedWidth(32)
+        self.lbl_zoom = QLabel("")
+        self.lbl_zoom.setObjectName("muted")
+        self.lbl_zoom.setMinimumWidth(150)
+        self.lbl_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bar.addWidget(self.btn_fit)
+        bar.addWidget(self.btn_100)
+        bar.addWidget(btn_out)
+        bar.addWidget(btn_in)
+        bar.addWidget(self.lbl_zoom)
         lay.addLayout(bar)
-        self.view = QLabel()
-        self.view.setAlignment(Qt.AlignCenter)
-        self.view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)   # the picture never sizes the window
-        self.view.setMinimumSize(160, 90)
-        self.view.setStyleSheet("background:#141417;border-radius:6px;")
+        self.view = ZoomView()
+        self.view.zoom_changed.connect(self._zoom_changed)
+        self.btn_fit.clicked.connect(lambda *_: self.view.set_fit())
+        self.btn_100.clicked.connect(lambda *_: self.view.set_zoom(1.0))
+        btn_out.clicked.connect(lambda *_: self.view.zoom_step(1 / 1.25))
+        btn_in.clicked.connect(lambda *_: self.view.zoom_step(1.25))
         lay.addWidget(self.view, 1)
         foot = QHBoxLayout()
         self.info = QLabel("")
@@ -1285,7 +1443,14 @@ class PreviewDialog(QDialog):
         return self.cache[key]
 
     def _show(self, pm):
-        self.view.setPixmap(pm.scaled(self.view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.view.set_pixmap(pm)
+
+    def _zoom_changed(self, scale, fit):
+        self.btn_fit.setChecked(fit)
+        self.btn_100.setChecked(not fit and abs(scale - 1.0) < 0.001)
+        pm = self.view.pm
+        size = f" · {pm.width()}×{pm.height()}" if pm is not None and not pm.isNull() else ""
+        self.lbl_zoom.setText(f"{'Fit · ' if fit else ''}{scale * 100:.0f}%{size}")
 
     def _wiggle(self):
         self._flip = not self._flip
@@ -1298,11 +1463,6 @@ class PreviewDialog(QDialog):
             self.timer.start(140)
             return
         self._show(self._pix({0: "sbs", 1: "ana", 3: "l", 4: "r"}[mode]))
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        if self.cb_mode.currentIndex() != 2:
-            self.render()
 
     def closeEvent(self, e):
         self.timer.stop()
@@ -2104,15 +2264,17 @@ class MainWindow(QMainWindow):
         self.timeline.view_changed.connect(self.preview_time.update)
         self.lbl_ptime = QLabel("—")
         self.lbl_ptime.setObjectName("muted")
-        self.btn_preview = QPushButton("Preview frame")
+        self.btn_preview = QPushButton("Preview")
+        self.btn_preview.setToolTip("Render a preview frame at the playhead")
+        self.btn_preview.setStyleSheet("padding: 6px 4px;")
         self.btn_preview.clicked.connect(self.preview_selected)
         pcol = QVBoxLayout()
-        pcol.setSpacing(0)
+        pcol.setSpacing(2)
         pcol.addWidget(section("Preview"))
         pcol.addWidget(self.lbl_ptime)
+        pcol.addWidget(self.btn_preview)
         tg.addLayout(pcol, 0, 0)
-        tg.addWidget(self.preview_time, 0, 1)             # same column and width as the timeline below
-        tg.addWidget(self.btn_preview, 0, 2)
+        tg.addWidget(self.preview_time, 0, 1, 1, 2)       # same span and width as the timeline below
 
         self.sp_reel_total = QSpinBox()
         self.sp_reel_total.setRange(10, 900)
@@ -2124,6 +2286,7 @@ class MainWindow(QMainWindow):
         tip = ("Converts a short reel of random moments spread through the selected video, "
                "using the current settings — a quick way to judge the 3D before a full conversion.")
         self.btn_reel = QPushButton("Conversion preview")
+        self.btn_reel.setFixedWidth(152)
         self.btn_reel.setToolTip(tip)
         self.btn_reel.clicked.connect(self.conversion_preview)
         rrow = QHBoxLayout()
@@ -2187,35 +2350,47 @@ class MainWindow(QMainWindow):
         self.ck_moments_all.toggled.connect(lambda *_: self._update_buttons())
         self.lbl_moments = QLabel("")
         self.lbl_moments.setObjectName("muted")
-        mtools = QHBoxLayout()
-        mtools.setContentsMargins(0, 0, 0, 0)
-        mtools.addWidget(self.btn_add_moment)
-        mtools.addWidget(self.btn_undo_moment)
-        mtools.addWidget(self.btn_redo_moment)
-        mtools.addWidget(self.btn_clear_moments)
-        mtools.addWidget(self.btn_delete_moment)
-        mtools.addSpacing(10)
+        for b_ in (self.btn_add_moment, self.btn_clear_moments, self.btn_delete_moment,
+                   self.btn_zoom_reset):
+            b_.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.lbl_moments.setMinimumWidth(0)
+        self.lbl_moments.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        mrow1 = QHBoxLayout()
+        mrow1.setContentsMargins(0, 0, 0, 0)
+        mrow1.setSpacing(6)
+        mrow1.addWidget(self.btn_add_moment)
+        mrow1.addWidget(self.btn_undo_moment)
+        mrow1.addWidget(self.btn_redo_moment)
+        mrow1.addWidget(self.btn_clear_moments)
+        mrow1.addWidget(self.btn_delete_moment)
+        mrow1.addStretch(1)
+        mrow1.addWidget(self.ck_moments_all)
+        mrow2 = QHBoxLayout()
+        mrow2.setContentsMargins(0, 0, 0, 0)
+        mrow2.setSpacing(6)
         zl = QLabel("Zoom")
         zl.setObjectName("muted")
-        mtools.addWidget(zl)
-        mtools.addWidget(self.btn_zoom_out)
-        mtools.addWidget(self.btn_zoom_in)
-        mtools.addWidget(self.btn_zoom_reset)
-        mtools.addWidget(self.lbl_moments, 1)
-        mtools.addWidget(self.ck_moments_all)
-        mcol = QVBoxLayout()
-        mcol.setSpacing(6)
-        mcol.addWidget(self.timeline)
-        mcol.addLayout(mtools)
+        mrow2.addWidget(zl)
+        mrow2.addWidget(self.btn_zoom_out)
+        mrow2.addWidget(self.btn_zoom_in)
+        mrow2.addWidget(self.btn_zoom_reset)
+        mrow2.addWidget(self.lbl_moments, 1)
         self.btn_moments = QPushButton("Moments preview")
         self.btn_moments.setToolTip(
             "Converts only your moments with the current settings. The moments stay the same, so you can run "
             "it again with another depth model or other settings and compare like for like (A/B testing). "
             "Moments are shared by every clip in the queue.")
         self.btn_moments.clicked.connect(self.moments_preview)
+        self.btn_moments.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        mrow2.addWidget(self.btn_moments)
+        mtools = QVBoxLayout()
+        mtools.setContentsMargins(0, 0, 0, 0)
+        mtools.setSpacing(6)
+        mtools.addLayout(mrow1)
+        mtools.addLayout(mrow2)
         tg.addWidget(section("Moments"), 2, 0, Qt.AlignTop)
-        tg.addLayout(mcol, 2, 1)
-        tg.addWidget(self.btn_moments, 2, 2, Qt.AlignTop)
+        tg.addWidget(self.timeline, 2, 1, 1, 2)           # full width, not squeezed beside a button
+        tg.addLayout(mtools, 3, 0, 1, 3)                  # controls span the whole card
         self.sp_reel_clip.valueChanged.connect(lambda v: setattr(self.timeline, "default_len", float(v)))
 
         self.ed_out = QLineEdit()
@@ -2230,9 +2405,12 @@ class MainWindow(QMainWindow):
         self.ck_open_done = QCheckBox("Open when done")
         self.ck_open_done.setToolTip("Open the output folder when a conversion or the whole queue has finished")
         orow.addWidget(self.ck_open_done)
-        tg.addWidget(section("Output"), 3, 0)
-        tg.addLayout(orow, 3, 1)
-        tg.addWidget(b_open, 3, 2)
+        b_open.setFixedWidth(152)
+        tg.addWidget(section("Output"), 4, 0)
+        tg.addLayout(orow, 4, 1)
+        tg.addWidget(b_open, 4, 2)
+        tg.setColumnMinimumWidth(0, 84)
+        tg.setColumnMinimumWidth(2, 152)
         tg.setColumnStretch(1, 1)
         leftc.addWidget(tc)
 
