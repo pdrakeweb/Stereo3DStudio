@@ -588,6 +588,7 @@ class Converter:
         self.thread = None
         self._depth_model = None
         self._depth_key = None
+        self._multi = None          # MultiGPUConverter while a split job runs
 
     # ---- control
     def running(self):
@@ -596,12 +597,16 @@ class Converter:
     def stop(self):
         self.stop_event.set()
         self.suspend_event.set()
+        if self._multi is not None:
+            self._multi.stop()
 
     def pause(self, paused):
         if paused:
             self.suspend_event.clear()
         else:
             self.suspend_event.set()
+        if self._multi is not None:
+            self._multi.pause(paused)
 
     def start(self, jobs, settings, output_dir):
         """jobs: list of (index, input_path)."""
@@ -679,6 +684,22 @@ class Converter:
                         self.on_item(index, "Done", f"{dt:.1f}s")
                         self.on_log(f"✔ {path.basename(input_path)} — {dt:.1f}s")
                         continue
+                    if settings.get("multi_gpu") and classify(input_path) == "Video":
+                        from .multigpu import MultiGPUConverter
+                        self._multi = MultiGPUConverter(self)
+                        try:
+                            handled = self._multi.convert(settings, input_path, output_dir)
+                        finally:
+                            self._multi = None
+                        if handled:
+                            if self.stop_event.is_set():
+                                self.on_item(index, "Stopped", "")
+                                stopped = True
+                                break
+                            dt = time.time() - t0
+                            self.on_item(index, "Done", f"{dt:.1f}s")
+                            self.on_log(f"✔ {path.basename(input_path)} — {dt:.1f}s")
+                            continue
                     args = self._prepare(settings, input_path, output_dir)
                     if not self._depth_model.loaded():
                         self.on_log(f"Loading depth model {args.depth_model} (first run downloads it)…")
