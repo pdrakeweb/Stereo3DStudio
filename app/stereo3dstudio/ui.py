@@ -31,6 +31,8 @@ ACCENT2 = AMBER
 STYLE = f"""
 * {{ font-family: 'Segoe UI', 'Inter', sans-serif; font-size: 10pt; color: {TXT}; }}
 QMainWindow, QDialog {{ background: {BG}; }}
+QStatusBar {{ background: {BG}; color: {GREEN}; font-weight: 600; }}
+QStatusBar::item {{ border: none; }}
 QWidget#side {{ background: {SIDE}; }}
 QWidget#content {{ background: {BG}; }}
 QFrame#card, QWidget#panel {{ background: {CARD}; border-radius: 16px; border: none; }}
@@ -2248,9 +2250,11 @@ class MainWindow(QMainWindow):
         b_save = QPushButton("Save")
         b_save.setToolTip("Overwrite the selected preset with the current settings")
         b_save.clicked.connect(self.save_preset)
+        self.btn_preset_save = b_save
         b_save_as = QPushButton("Save As…")
         b_save_as.setToolTip("Save the current settings as a new preset")
         b_save_as.clicked.connect(self.save_preset_as)
+        self.btn_preset_save_as = b_save_as
         b_del = QPushButton("Delete")
         b_del.clicked.connect(self.delete_preset)
         prs.addWidget(self.cb_preset, 1)
@@ -2258,6 +2262,17 @@ class MainWindow(QMainWindow):
         prs.addWidget(b_save_as)
         prs.addWidget(b_del)
         rl.addLayout(prs)
+        # Visible confirmation for preset actions (the log panel is hidden by default,
+        # so a log line alone gives no indication that Save did anything).
+        self.lbl_preset_status = QLabel("")
+        self.lbl_preset_status.setWordWrap(True)
+        self.lbl_preset_status.setStyleSheet(f"color: {GREEN}; font-weight: 700;")
+        self.lbl_preset_status.setVisible(False)
+        rl.addWidget(self.lbl_preset_status)
+        self._preset_status_timer = QTimer(self)
+        self._preset_status_timer.setSingleShot(True)
+        self._preset_status_timer.timeout.connect(
+            lambda: self.lbl_preset_status.setVisible(False))
         tabs = QTabWidget()
         self.tabs = tabs
         tabs.addTab(self._tab_3d(), "3D")
@@ -2916,6 +2931,19 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, APP_NAME, f"Could not load preset:\n{e}")
 
+    def _preset_feedback(self, text, button=None, ok=True):
+        """Show a clear, visible confirmation next to the preset controls."""
+        self.lbl_preset_status.setText(text)
+        self.lbl_preset_status.setStyleSheet(
+            f"color: {GREEN if ok else RED}; font-weight: 700;")
+        self.lbl_preset_status.setVisible(True)
+        self._preset_status_timer.start(10000)
+        self.statusBar().showMessage(text, 10000)
+        if button is not None:
+            original = button.text()
+            button.setText("Saved" if ok else original)
+            QTimer.singleShot(2500, lambda: button.setText(original))
+
     def save_preset(self):
         """Save: overwrite the selected user preset with current settings."""
         name = self.cb_preset.currentData()
@@ -2924,9 +2952,17 @@ class MainWindow(QMainWindow):
                                     "Select one of your own presets to overwrite with Save, "
                                     "or use Save As… to create a new preset.")
             return
-        saved = S.save_preset(name, self.collect())
+        try:
+            saved = S.save_preset(name, self.collect())
+        except Exception as e:
+            self._preset_feedback(f"Preset NOT saved: {e}", ok=False)
+            QMessageBox.warning(self, APP_NAME, f"Could not save preset:\n{e}")
+            return
         self._refresh_presets(select=saved)
         self.append_log(f"Preset saved: {saved}")
+        self._preset_feedback(
+            f"Saved \u201c{saved}\u201d \u00b7 {time.strftime('%I:%M:%S %p')}",
+            button=self.btn_preset_save)
 
     def save_preset_as(self):
         """Save As: save current settings under a (new) name."""
@@ -2942,9 +2978,17 @@ class MainWindow(QMainWindow):
                 if QMessageBox.question(self, APP_NAME, f"Overwrite the existing preset “{name}”?",
                                         QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                     return
-            saved = S.save_preset(name, self.collect())
+            try:
+                saved = S.save_preset(name, self.collect())
+            except Exception as e:
+                self._preset_feedback(f"Preset NOT saved: {e}", ok=False)
+                QMessageBox.warning(self, APP_NAME, f"Could not save preset:\n{e}")
+                return
             self._refresh_presets(select=saved)
             self.append_log(f"Preset saved: {saved}")
+            self._preset_feedback(
+                f"Saved \u201c{saved}\u201d \u00b7 {time.strftime('%I:%M:%S %p')}",
+                button=self.btn_preset_save_as)
 
     def delete_preset(self):
         name = self.cb_preset.currentData()
@@ -2953,6 +2997,7 @@ class MainWindow(QMainWindow):
             return
         S.delete_preset(name)
         self._refresh_presets()
+        self._preset_feedback(f"Deleted preset \u201c{name}\u201d.")
 
     # ---------- queue
     def dragEnterEvent(self, e):
