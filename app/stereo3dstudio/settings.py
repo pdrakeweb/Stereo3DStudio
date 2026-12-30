@@ -87,6 +87,35 @@ METHODS = {
     "Grid sample (classic)": "grid_sample",
 }
 
+# Inpaint quality slider stops, fastest -> best. Only shown for inpaint methods.
+# max_width caps the width the inpaint model runs at; the filled holes are composited
+# back into the full-resolution eye, so output size never changes (None = full width).
+# overlap is the video model's temporal pre/post padding: less overlap = fewer repeated
+# window computations (stride 12-(pre+post) of a 12-frame window), more edge flicker risk.
+INPAINT_METHODS = {"mlbw_l2_inpaint", "forward_inpaint"}
+INPAINT_QUALITY = [
+    {"label": "Fastest", "max_width": 960, "overlap": [0, 0],
+     "mask_inner_dilation": 0, "mask_outer_dilation": 0},
+    {"label": "Fast", "max_width": 1280, "overlap": [3, 0],
+     "mask_inner_dilation": 0, "mask_outer_dilation": 0},
+    {"label": "Balanced", "max_width": 1600, "overlap": [3, 0],
+     "mask_inner_dilation": 0, "mask_outer_dilation": 0},
+    {"label": "Quality", "max_width": 1920, "overlap": [3, 3],
+     "mask_inner_dilation": 0, "mask_outer_dilation": 0},
+    {"label": "Best", "max_width": None, "overlap": [3, 3],
+     "mask_inner_dilation": 0, "mask_outer_dilation": 0},
+]
+
+
+def inpaint_quality(index):
+    """Slider stop (0=Fastest .. 4=Best) -> inpaint settings dict, clamped."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        index = len(INPAINT_QUALITY) - 1
+    return INPAINT_QUALITY[max(0, min(len(INPAINT_QUALITY) - 1, index))]
+
+
 SHARP_RENDER = {                                # SHARP render size for videos
     "Fast — 720p (recommended)": 720,
     "Balanced — 1080p (sharper, about 2× slower)": 1080,
@@ -107,6 +136,7 @@ DEFAULTS = {
     "depth_model": "Any_V2_L",      # best detail; fits 16 GB at default resolution
     "resolution": 0,                # model default (higher multiplies VRAM + time)
     "method": "mlbw_l2_inpaint",    # fills revealed gaps - cleanest edges
+    "inpaint_quality": 4,           # inpaint slider stop 0=Fastest..4=Best (Best = previous behaviour)
     "max_height": 1080,
     "pad_16x9": True,
     "image_output": "single",       # images: one 3D file, or two files (left/right or colour/depth)
