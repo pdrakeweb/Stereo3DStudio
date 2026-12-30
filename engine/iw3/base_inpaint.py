@@ -154,6 +154,26 @@ class InpaintComponent(nn.Module, ABC):
             x = F.interpolate(x, size=(new_h, new_w), mode="bilinear", antialias=True, align_corners=False)
         return x
 
+    @classmethod
+    def _inpaint_at_width(cls, model_infer, eye, mask, max_width):
+        """Run the inpaint model at at most max_width wide and composite only the
+        filled holes back into the full-resolution eye. Outside the mask the eye
+        is returned pixel-exact, so output size/quality there never changes --
+        unlike stock max_width, which shrank the whole frame."""
+        if max_width is None or eye.shape[-1] <= max_width:
+            return model_infer(eye, mask)
+        small_eye = cls._resize(eye, max_width)
+        small_mask = F.interpolate(mask.float(), size=small_eye.shape[-2:], mode="area") > 0
+        filled = model_infer(small_eye, small_mask)
+        filled = F.interpolate(
+            filled.float(), size=eye.shape[-2:], mode="bilinear", antialias=True, align_corners=False
+        )
+        # Feather the composite edge by ~1px so the upscaled fill meets the
+        # full-resolution eye without a hard seam at the mask boundary.
+        alpha = F.pad(mask.float(), (2, 2, 2, 2), mode="replicate")
+        alpha = F.avg_pool2d(F.max_pool2d(alpha, 3, stride=1), 3, stride=1)
+        return (eye.float() * (1.0 - alpha) + filled * alpha).to(eye.dtype)
+
 
 class BaseImageInpaint(InpaintComponent):
     model: LightInpaintV1 | None
@@ -199,6 +219,7 @@ class BaseImageInpaint(InpaintComponent):
         inner_dilation: int = 0,
         outer_dilation: int = 0,
         base_width: int | None = None,
+        max_width: int | None = None,
     ) -> torch.Tensor:
         assert self.model is not None
         if is_left:
@@ -211,7 +232,7 @@ class BaseImageInpaint(InpaintComponent):
             outer_dilation=outer_dilation,
             base_width=base_width,
         )
-        eye = self.model.infer(eye, mask)
+        eye = self._inpaint_at_width(self.model.infer, eye, mask, max_width)
 
         if is_left:
             eye = eye.flip(-1)
@@ -227,6 +248,7 @@ class BaseImageInpaint(InpaintComponent):
         inner_dilation: int = 0,
         outer_dilation: int = 0,
         base_width: int | None = None,
+        max_width: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if synthetic_view == "both":
             assert left_mask is not None
@@ -238,6 +260,7 @@ class BaseImageInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
             right_eye = self._inpaint_single(
                 right_eye,
@@ -246,6 +269,7 @@ class BaseImageInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
         elif synthetic_view == "right":
             assert right_mask is not None
@@ -256,6 +280,7 @@ class BaseImageInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
         elif synthetic_view == "left":
             assert left_mask is not None
@@ -266,6 +291,7 @@ class BaseImageInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
         return left_eye, right_eye
 
@@ -282,7 +308,6 @@ class BaseImageInpaint(InpaintComponent):
         preserve_screen_border: bool = False,
         enable_amp: bool = True,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        x = self._resize(x, max_width)
         return self(
             x,
             depth,
@@ -293,6 +318,7 @@ class BaseImageInpaint(InpaintComponent):
             outer_dilation=outer_dilation,
             preserve_screen_border=preserve_screen_border,
             enable_amp=enable_amp,
+            max_width=max_width,
         )
 
     def forward(
@@ -306,6 +332,7 @@ class BaseImageInpaint(InpaintComponent):
         outer_dilation: int = 0,
         preserve_screen_border: bool = False,
         enable_amp: bool = True,
+        max_width: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         left_eye, right_eye, left_mask, right_mask = self.apply_warp(
             x,
@@ -325,6 +352,7 @@ class BaseImageInpaint(InpaintComponent):
             inner_dilation=inner_dilation,
             outer_dilation=outer_dilation,
             base_width=depth.shape[-1],
+            max_width=max_width,
         )
 
 
@@ -344,6 +372,7 @@ class BaseVideoInpaint(InpaintComponent):
         self.frame_queue = None
         self.synthetic_view = None
         self.base_width = None
+        self.max_width = None
         self.device = create_device(device_id)
         self.eval()
 
@@ -408,6 +437,7 @@ class BaseVideoInpaint(InpaintComponent):
         inner_dilation: int = 0,
         outer_dilation: int = 0,
         base_width: int | None = None,
+        max_width: int | None = None,
     ) -> torch.Tensor:
         assert self.model is not None
         if is_left:
@@ -420,7 +450,7 @@ class BaseVideoInpaint(InpaintComponent):
             outer_dilation=outer_dilation,
             base_width=base_width,
         )
-        eye = self.model.infer(eye, mask)
+        eye = self._inpaint_at_width(self.model.infer, eye, mask, max_width)
 
         if is_left:
             eye = eye.flip(-1)
@@ -436,6 +466,7 @@ class BaseVideoInpaint(InpaintComponent):
         inner_dilation: int = 0,
         outer_dilation: int = 0,
         base_width: int | None = None,
+        max_width: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if synthetic_view == "both":
             assert left_mask is not None
@@ -447,6 +478,7 @@ class BaseVideoInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
             right_eye = self._inpaint_single(
                 right_eye,
@@ -455,6 +487,7 @@ class BaseVideoInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
         elif synthetic_view == "right":
             assert right_mask is not None
@@ -465,6 +498,7 @@ class BaseVideoInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
         elif synthetic_view == "left":
             assert left_mask is not None
@@ -475,6 +509,7 @@ class BaseVideoInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=max_width,
             )
         return left_eye, right_eye
 
@@ -507,6 +542,7 @@ class BaseVideoInpaint(InpaintComponent):
                 inner_dilation=inner_dilation,
                 outer_dilation=outer_dilation,
                 base_width=base_width,
+                max_width=self.max_width,
             )
 
             if flush:
@@ -539,7 +575,7 @@ class BaseVideoInpaint(InpaintComponent):
         enable_amp: bool = True,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         assert x.shape[0] <= self.model_seq
-        x = self._resize(x, max_width)
+        self.max_width = max_width
 
         self.synthetic_view = synthetic_view
         self.base_width = depth.shape[-1]
