@@ -92,12 +92,27 @@ if ($Cpu) {
     if ($out -match "CUDA\s*Version\s*:?\s*([0-9]+)\.([0-9]+)") {
         $cudaMax = [double]::Parse(("{0}.{1}" -f $Matches[1], $Matches[2]), [Globalization.CultureInfo]::InvariantCulture)
     }
-    $cc = (& $smi --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
-    $isBlackwell = ("$name" -match "RTX\s*50|RTX PRO|B[0-9]{2,3}") -or ("$cc" -match "^1[2-9]\.")
+    # Query ALL GPUs: a Pascal card (P100/GTX 10, compute_cap 6.x) needs the
+    # cu126 build - CUDA 13 / cu132 dropped sm_60 kernels. cu126 is the same
+    # PyTorch version and fully supports Ampere/Ada (e.g. RTX A4000 sm_86),
+    # so choosing it for a mixed Pascal+Ampere machine does not change
+    # quality and keeps both cards usable in one install.
+    $ccAll = @(& $smi --query-gpu=compute_cap --format=csv,noheader 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $cc = $ccAll | Select-Object -First 1
+    $hasPascal = @($ccAll | Where-Object { $_ -match "^[0-6]\." }).Count -gt 0
+    $hasBlackwellCc = @($ccAll | Where-Object { $_ -match "^1[2-9]\." }).Count -gt 0
+    $isBlackwell = ("$name" -match "RTX\s*50|RTX PRO|B[0-9]{2,3}") -or $hasBlackwellCc
     Ok ("Driver {0}  (CUDA {1})" -f $driver, $(if ($cudaMax -gt 0) { $cudaMax } else { "n/a" }))
 
-    if ($driver -ge 580 -or $cudaMax -ge 13.0) { $Flavor = "cu132" }        # CUDA 13.x driver
+    if ($hasPascal -and -not $isBlackwell -and ($driver -ge 528 -or $cudaMax -ge 12.6)) {
+        $Flavor = "cu126"   # Pascal present: cu132 has no sm_60 kernels
+        Ok "Pascal GPU detected (compute_cap $($ccAll -join ', ')) - using cu126 so it stays usable; newer cards are fully supported by this build."
+    }
+    elseif ($driver -ge 580 -or $cudaMax -ge 13.0) { $Flavor = "cu132" }        # CUDA 13.x driver
     elseif ($driver -ge 528 -or $cudaMax -ge 12.6) { $Flavor = "cu126" }    # CUDA 12.x driver
+    if ($hasPascal -and $isBlackwell) {
+        Warn "Pascal + Blackwell in one machine cannot share one PyTorch build (cu126 lacks Blackwell, cu132 lacks Pascal). Installing cu132; the Pascal card will not be usable in this install - use a second install folder for it."
+    }
     if ($isBlackwell -and $Flavor -eq "cu126") {
         Warn "RTX 50-series needs a CUDA 13 driver (580 or newer). Please update the driver."
         $Flavor = "cpu"
