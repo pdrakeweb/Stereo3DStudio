@@ -166,7 +166,7 @@ class SpeedLine(QWidget):
         self.points = []  # (time, fps)
         # Shrink with the card (log open / short window) instead of forcing a
         # 160x70 graph over the ETA/elapsed text and the neighbouring card.
-        self.setMinimumSize(80, 38)
+        self.setMinimumSize(48, 34)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.timer = QTimer(self)
 
@@ -380,6 +380,7 @@ class MomentTimeline(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(self.STRIP_H + self.TAB_H + self.RULER_H + 6)
+
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.duration = 0.0
@@ -401,6 +402,13 @@ class MomentTimeline(QWidget):
         self._thumb_timer.setSingleShot(True)
         self._thumb_timer.timeout.connect(self._load_view_thumbs)
         self._thumbs_ready.connect(self._on_thumbs)
+
+    def set_strip_height(self, h):
+        # Short windows: a shorter filmstrip, never squeezed controls below it.
+        self.STRIP_H = int(h)
+        self.setMinimumHeight(self.STRIP_H + self.TAB_H + self.RULER_H + 6)
+        self.updateGeometry()
+        self.update()
 
     # ----- data
     def set_video(self, video_path, duration):
@@ -2134,6 +2142,7 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(content)
         outer.setContentsMargins(18, 16, 18, 16)
         outer.setSpacing(12)
+        self._outer = outer
         rootl.addWidget(content, 1)
 
         head = QHBoxLayout()
@@ -2143,6 +2152,7 @@ class MainWindow(QMainWindow):
         h1.setObjectName("h1")
         sub = QLabel("2D → 3D images and video for the Odyssey 3D")
         sub.setObjectName("muted")
+        self._head_sub = sub
         tb.addWidget(h1)
         tb.addWidget(sub)
         head.addLayout(tb)
@@ -2165,7 +2175,25 @@ class MainWindow(QMainWindow):
         rightc = QVBoxLayout(rightw)
         rightc.setContentsMargins(0, 0, 0, 0)
         rightc.setSpacing(12)
-        body.addWidget(leftw)
+        # The left column's cards have real minimum heights (queue + stats +
+        # tools/Moments). Without a scroll area Qt squeezes them below those
+        # minimums on short windows / with the log open: Moments buttons
+        # collapsed to a few px tall with only the tops of the letters
+        # showing, and the FPS label was clipped by the sparkline. Scroll
+        # instead of squeezing; compact tiers in _apply_responsive() keep
+        # scrolling rare.
+        leftscroll = QScrollArea()
+        leftscroll.setWidgetResizable(True)
+        leftscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        leftscroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        leftscroll.setFrameShape(QFrame.NoFrame)
+        leftscroll.setStyleSheet("QScrollArea { background: transparent; border: none; }"
+                                 "QScrollArea > QWidget > QWidget { background: transparent; }")
+        leftscroll.setMinimumWidth(430)
+        leftscroll.setWidget(leftw)
+        self._left_scroll = leftscroll
+        self._leftw = leftw
+        body.addWidget(leftscroll)
         body.addWidget(rightw)
         body.setStretchFactor(0, 3)
         body.setStretchFactor(1, 2)
@@ -2173,7 +2201,9 @@ class MainWindow(QMainWindow):
 
         # ----- queue card
         qc = card()
+        self._queue_card = qc
         ql = QVBoxLayout(qc)
+        self._queue_layout = ql
         ql.setContentsMargins(20, 16, 20, 14)
         top = QHBoxLayout()
         h = QLabel("Queue")
@@ -2220,16 +2250,27 @@ class MainWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.setFocusPolicy(Qt.NoFocus)
         self.table.itemSelectionChanged.connect(self._on_selection)
-        ql.addWidget(self.table, 1)
         self.drop_hint = QLabel("Drop images, videos or folders anywhere in this window")
         self.drop_hint.setObjectName("muted")
         self.drop_hint.setAlignment(Qt.AlignCenter)
+        self.drop_hint.setWordWrap(True)
         self.scrub = ScrubView()                       # 2D view of the selected video at the playhead
         self.scrub.setVisible(False)
-        brow = QHBoxLayout()
-        brow.addWidget(self.scrub, 0, Qt.AlignBottom)
-        brow.addWidget(self.drop_hint, 1, Qt.AlignBottom)
-        ql.addLayout(brow)
+        # Scrub preview beside the table, not below it: below-table placement
+        # added its full height to the left column and helped squeeze the
+        # Moments controls on short windows.
+        qrow = QHBoxLayout()
+        qrow.setContentsMargins(0, 0, 0, 0)
+        qrow.setSpacing(10)
+        qrow.addWidget(self.table, 1)
+        scrubcol = QVBoxLayout()
+        scrubcol.setContentsMargins(0, 0, 0, 0)
+        scrubcol.setSpacing(6)
+        scrubcol.addWidget(self.scrub, 0, Qt.AlignTop)
+        scrubcol.addWidget(self.drop_hint, 0, Qt.AlignTop)
+        scrubcol.addStretch(1)
+        qrow.addLayout(scrubcol)
+        ql.addLayout(qrow, 1)
         leftc.addWidget(qc, 1)
 
         # ----- stats row: speed card + progress gauge card
@@ -2260,10 +2301,12 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._tick_elapsed)
         sg.setColumnStretch(1, 1)
-        sg.setColumnMinimumWidth(0, 92)
+        # FPS text at 23pt needs ~150px; a 92px column clipped "2.5 fps"
+        # behind the sparkline. The sparkline shrinks instead.
+        sg.setColumnMinimumWidth(0, 150)
         for _lbl in (self.lbl_speed, self.lbl_eta, self.lbl_elapsed):
             _lbl.setMinimumWidth(0)
-            _lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            _lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         stats.addWidget(sc, 1)
 
         gc = card()
@@ -2310,7 +2353,9 @@ class MainWindow(QMainWindow):
 
         # ----- tools card: preview, reel, output
         tc = card()
+        self._tools_card = tc
         tg = QGridLayout(tc)
+        self._tools_layout = tg
         tg.setContentsMargins(20, 16, 20, 16)
         tg.setHorizontalSpacing(12)
         tg.setVerticalSpacing(10)
@@ -2328,8 +2373,12 @@ class MainWindow(QMainWindow):
         pcol = QVBoxLayout()
         pcol.setSpacing(2)
         pcol.addWidget(section("Preview"))
-        pcol.addWidget(self.lbl_ptime)
-        pcol.addWidget(self.btn_preview)
+        prow2 = QHBoxLayout()
+        prow2.setContentsMargins(0, 0, 0, 0)
+        prow2.setSpacing(6)
+        prow2.addWidget(self.lbl_ptime)
+        prow2.addWidget(self.btn_preview, 1)
+        pcol.addLayout(prow2)
         tg.addLayout(pcol, 0, 0)
         tg.addWidget(self.preview_time, 0, 1, 1, 2)       # same span and width as the timeline below
 
@@ -2356,7 +2405,7 @@ class MainWindow(QMainWindow):
         # your own moments: same moments every time -> fair A/B tests of models and settings
         self.timeline.changed.connect(self._moments_changed)
         self.timeline.playhead_moved.connect(self._timeline_scrubbed)
-        self.btn_add_moment = QPushButton("+ Add moment")
+        self.btn_add_moment = QPushButton("+ Moment")
         self.btn_add_moment.setToolTip("Adds a moment at the playhead, as long as the “s moments” value above. "
                                        "Tip: double-click the timeline to add one right there.")
         self.btn_add_moment.clicked.connect(lambda: self.timeline.add_moment())
@@ -2408,6 +2457,12 @@ class MainWindow(QMainWindow):
         self.lbl_moments = QLabel("")
         self.lbl_moments.setObjectName("muted")
         for b_ in (self.btn_add_moment, self.btn_clear_moments, self.btn_delete_moment,
+                   self.btn_zoom_reset, self.btn_undo_moment, self.btn_redo_moment,
+                   self.btn_zoom_out, self.btn_zoom_in):
+            # Fixed height floor: these must never collapse to a sliver with
+            # only the tops of the letters visible (short window / log open).
+            b_.setMinimumHeight(28)
+        for b_ in (self.btn_add_moment, self.btn_clear_moments, self.btn_delete_moment,
                    self.btn_zoom_reset):
             b_.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             b_.setStyleSheet("padding: 7px 8px;")       # narrower, so the row fits at minimum window width
@@ -2443,6 +2498,7 @@ class MainWindow(QMainWindow):
             "Moments are shared by every clip in the queue.")
         self.btn_moments.clicked.connect(self.moments_preview)
         self.btn_moments.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_moments.setMinimumHeight(28)
         mrow2.addWidget(self.btn_moments)
         mtools = QVBoxLayout()
         mtools.setContentsMargins(0, 0, 0, 0)
@@ -2894,10 +2950,17 @@ class MainWindow(QMainWindow):
         self.ck_fp16 = QCheckBox("FP16 / mixed precision (faster)")
         self.ck_lowvram = QCheckBox("Low VRAM mode")
         self.ck_stream = QCheckBox("Multiple CUDA streams")
+        self.ck_multigpu = QCheckBox("Multi-GPU split (scene boundaries)")
+        self.ck_multigpu.setToolTip(
+            "Split one video across all GPUs and re-stitch the segments. Segments start at "
+            "scene cuts, where depth/inpaint state resets anyway; long scenes are subdivided "
+            "into balanced sub-segments whose first 60 frames are warmup (processed, then "
+            "discarded) so the join has no visible seam. Best with two similar full-speed "
+            "GPUs; a much slower second GPU can set the finish time.")
         self.ck_awake = QCheckBox("Keep the PC awake while converting")
         self.ck_awake.setToolTip("Stops Windows from going to sleep during a conversion, so long renders don't stall. "
                                  "The screen can still turn off. Normal sleep returns when the queue finishes.")
-        for c in (self.ck_fp16, self.ck_lowvram, self.ck_stream, self.ck_awake):
+        for c in (self.ck_fp16, self.ck_lowvram, self.ck_stream, self.ck_multigpu, self.ck_awake):
             g.addWidget(c, g.rowCount(), 1)
         b_free = QPushButton("Unload model from VRAM")
         b_free.clicked.connect(lambda: (self.converter.free_model(), self.append_log("Model unloaded.")))
@@ -2954,6 +3017,7 @@ class MainWindow(QMainWindow):
         self.ck_fp16.setChecked(s["fp16"])
         self.ck_lowvram.setChecked(s["low_vram"])
         self.ck_stream.setChecked(s["cuda_stream"])
+        self.ck_multigpu.setChecked(bool(s.get("multi_gpu", False)))
         self.ck_recursive.setChecked(s["recursive"])
         self._set_combo_data(self.cb_imgout, s.get("image_output", "single"))
         self.ck_auto_img.setChecked(bool(s.get("auto_image_preset", True)))
@@ -3017,6 +3081,7 @@ class MainWindow(QMainWindow):
             "fp16": self.ck_fp16.isChecked(),
             "max_workers": self.cb_workers.currentData(),
             "cuda_stream": self.ck_stream.isChecked(),
+            "multi_gpu": self.ck_multigpu.isChecked(),
             "output_dir": self.ed_out.text().strip(),
             "recursive": self.ck_recursive.isChecked(),
             "image_output": self.cb_imgout.currentData(),
@@ -4204,49 +4269,75 @@ class MainWindow(QMainWindow):
         self._apply_responsive()
 
     def _apply_responsive(self):
-        """Short window / log open: shrink every vertical consumer together.
+        """Short window / log open: compact every vertical consumer together.
 
-        Opening the 150px log used to take its height out of the Speed/
-        Progress cards alone, squeezing them below their content so the
-        gauge/sparkline were occluded by the queue bar and text under them.
-        Now the log, queue floor, scrub preview, and stats cards all step
-        down together, and the graphs themselves scale to the card.
+        The left column (queue + Speed/Progress + tools/Moments) has a real
+        minimum height well above a 720px window with the log open. Earlier
+        tiers only shrank the stats cards, so Qt squeezed the tools card:
+        Moments buttons collapsed to 7-22px tall (only the tops of the
+        letters showing, timeline overlapping them) and the FPS label was
+        clipped in a 92px column. Now: compact tiers shrink header, queue,
+        scrub, stats, timeline strip, tools margins and the log together,
+        card minimum heights are enforced, and the left column scrolls
+        instead of squeezing anything below its minimum.
         """
         if not hasattr(self, "scrub") or not hasattr(self, "table"):
             return
         h = self.height()
         log_open = hasattr(self, "log") and self.log.isVisible()
-        if h >= 880 and not log_open:
-            want, floor, log_h, stats_h = (160, 90), 180, 150, 150
-        elif h >= 880:
-            want, floor, log_h, stats_h = (160, 90), 150, 130, 140
-        elif h >= 700 and not log_open:
-            want, floor, log_h, stats_h = (128, 72), 135, 96, 124
-        elif h >= 700:
-            want, floor, log_h, stats_h = (128, 72), 120, 96, 124
-        elif not log_open:
-            want, floor, log_h, stats_h = (112, 63), 120, 76, 124
+        # tier: scrub, table floor, log, stats, strip, compact?
+        if h >= 920 and not log_open:
+            want, floor, log_h, stats_h, strip = (160, 90), 180, 150, 150, 66
+        elif h >= 864:
+            want, floor, log_h, stats_h, strip = (128, 72), 135, 96, 132, 54
+        elif h >= 768:
+            want, floor, log_h, stats_h, strip = (112, 63), 120, 88, 124, 46
         else:
-            want, floor, log_h, stats_h = (112, 63), 96, 76, 112
+            want, floor, log_h, stats_h, strip = (96, 54), 96, 76, 116, 40
+        compact = stats_h < 150
         if (self.scrub.width(), self.scrub.height()) != want:
             self.scrub.setFixedSize(*want)
             self.scrub._paint()
+        self.drop_hint.setFixedWidth(want[0])
         if self.table.minimumHeight() != floor:
             self.table.setMinimumHeight(floor)
         if hasattr(self, "log") and self.log.height() != log_h:
             self.log.setFixedHeight(log_h)
+        if hasattr(self, "timeline") and self.timeline.STRIP_H != strip:
+            self.timeline.set_strip_height(strip)
+        # header / outer chrome
+        if hasattr(self, "_head_sub"):
+            self._head_sub.setVisible(h >= 800)
+        if hasattr(self, "_outer"):
+            m = 12 if compact else 18
+            self._outer.setContentsMargins(m, 10 if compact else 16, m, 10 if compact else 16)
+            self._outer.setSpacing(8 if compact else 12)
+        # queue card minimum: margins + header row + table/scrub column
+        if hasattr(self, "_queue_card"):
+            qm = (14, 10, 14, 10) if compact else (20, 16, 20, 14)
+            self._queue_layout.setContentsMargins(*qm)
+            self._queue_card.setMinimumHeight(
+                qm[1] + qm[3] + 34 + 6 + max(floor, want[1] + 42))
         if hasattr(self, "_stats_cards"):
-            compact = stats_h < 150
             for card_ in self._stats_cards:
                 card_.setMaximumHeight(stats_h)
-                card_.setMinimumHeight(min(112, stats_h))
+                card_.setMinimumHeight(stats_h)
             sg, gl = self._stats_layouts
-            m = (14, 10, 14, 10) if compact else (20, 12, 20, 12)
+            m = (14, 8, 14, 8) if compact else (20, 12, 20, 12)
             sg.setContentsMargins(*m)
-            sg.setVerticalSpacing(3 if compact else 4)
-            gl.setContentsMargins(m[0], m[1], m[2], 10 if compact else 12)
-            gl.setSpacing(4 if compact else 6)
+            sg.setVerticalSpacing(2 if compact else 4)
+            sg.setColumnMinimumWidth(0, 132 if compact else 150)
+            gl.setContentsMargins(m[0], m[1], m[2], 8 if compact else 12)
+            gl.setSpacing(3 if compact else 6)
             self.lbl_speed.setStyleSheet("font-size: 17pt;" if compact else "")
+        # tools/Moments card: compact margins/spacing, enforced minimum so
+        # the Moments button rows can never be squeezed.
+        if hasattr(self, "_tools_card"):
+            tg = self._tools_layout
+            tm = (14, 10, 14, 10) if compact else (20, 16, 20, 16)
+            tg.setContentsMargins(*tm)
+            tg.setVerticalSpacing(6 if compact else 10)
+            self._tools_card.setMinimumHeight(tg.sizeHint().height())
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
