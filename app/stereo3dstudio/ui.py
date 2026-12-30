@@ -106,8 +106,15 @@ class Gauge(QProgressBar):
     def __init__(self):
         super().__init__()
         self.setTextVisible(False)
-        self.setMinimumSize(190, 76)   # paint scales to height; a taller floor steals queue height
+        # Paint scales to whatever height the layout gives it. A tall/wide floor
+        # here forced the gauge under the queue bar/text when the log panel
+        # opened and the stats cards were vertically reduced.
+        self.setMinimumSize(110, 44)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setStyleSheet("QProgressBar { background: transparent; max-height: 100000px; }")
+
+    def sizeHint(self):
+        return QSize(220, 76)   # preferred full size; minimum above lets it shrink cleanly
 
     def paintEvent(self, e):
         from PySide6.QtGui import QPainter, QPen
@@ -115,7 +122,7 @@ class Gauge(QProgressBar):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        thick = max(12, int(min(w, h * 2) * 0.09))
+        thick = max(8, int(min(w, h * 2) * 0.09))
         d = min(w - thick - 4, (h - thick / 2 - 4) * 2)
         rect = QRectF((w - d) / 2, thick / 2 + 2, d, d)
         p.setPen(QPen(QColor("#3a3a41"), thick, Qt.SolidLine, Qt.FlatCap))
@@ -126,21 +133,25 @@ class Gauge(QProgressBar):
             p.setPen(QPen(QColor(progress_color(frac)), thick, Qt.SolidLine, Qt.FlatCap))
             p.drawArc(rect, 180 * 16, int(-180 * 16 * frac))
         f = p.font()
-        f.setPointSizeF(22)
+        # Scale the number with the gauge so a vertically reduced card shows a
+        # smaller complete gauge instead of a full-size one clipped/overlapped
+        # by the queue bar and text below it.
+        f.setPointSizeF(max(11.0, min(22.0, h * 0.30)))
         f.setWeight(QFont.ExtraBold)
         p.setFont(f)
         p.setPen(QColor(TXT))
         txt = "…" if mx <= 0 else f"{int(round(frac * 100))}"
-        tr = QRectF(0, rect.center().y() - 40, w, 44)
+        th = p.fontMetrics().height() + 4
+        tr = QRectF(0, max(0.0, rect.center().y() - th), w, th)
         p.drawText(tr, Qt.AlignHCenter | Qt.AlignBottom, txt)
         if mx > 0:
             fm = p.fontMetrics()
             x = w / 2 + fm.horizontalAdvance(txt) / 2 + 2
-            f.setPointSizeF(10)
+            f.setPointSizeF(max(7.0, min(10.0, h * 0.14)))
             f.setWeight(QFont.DemiBold)
             p.setFont(f)
             p.setPen(QColor(MUTED))
-            p.drawText(QRectF(x, tr.top(), 30, 40), Qt.AlignLeft | Qt.AlignBottom, "%")
+            p.drawText(QRectF(x, tr.top(), 30, th), Qt.AlignLeft | Qt.AlignBottom, "%")
         p.end()
 
 
@@ -151,10 +162,17 @@ class SpeedLine(QWidget):
     def __init__(self):
         super().__init__()
         self.points = []  # (time, fps)
-        self.setMinimumSize(160, 70)
+        # Shrink with the card (log open / short window) instead of forcing a
+        # 160x70 graph over the ETA/elapsed text and the neighbouring card.
+        self.setMinimumSize(80, 38)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.timer = QTimer(self)
+
         self.timer.setInterval(100)       # smooth, slow scroll
         self.timer.timeout.connect(self.update)
+
+    def sizeHint(self):
+        return QSize(180, 70)   # preferred full size; minimum above lets it shrink cleanly
 
     def push(self, fps):
         now = time.time()
@@ -2077,7 +2095,7 @@ class MainWindow(QMainWindow):
         self.btn_live.setToolTip("Small window showing a converted SBS frame every N frames while encoding")
         self.btn_live.toggled.connect(self.toggle_live)
         self.btn_log = nav("Log", "log", True)
-        self.btn_log.toggled.connect(lambda on: self.log.setVisible(on))
+        self.btn_log.toggled.connect(self._toggle_log)
         about = nav("About", "about")
         about.clicked.connect(lambda: AboutDialog(self, self.icon_path).exec())
         sl.addStretch(1)
@@ -2231,7 +2249,10 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._tick_elapsed)
         sg.setColumnStretch(1, 1)
-        sg.setColumnMinimumWidth(0, 110)
+        sg.setColumnMinimumWidth(0, 92)
+        for _lbl in (self.lbl_speed, self.lbl_eta, self.lbl_elapsed):
+            _lbl.setMinimumWidth(0)
+            _lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         stats.addWidget(sc, 1)
 
         gc = card()
@@ -2245,15 +2266,23 @@ class MainWindow(QMainWindow):
         qrow = QHBoxLayout()
         self.lbl_queue = QLabel("Queue 0 / 0")
         self.lbl_queue.setObjectName("muted")
+        self.lbl_queue.setMinimumWidth(0)
         qrow.addWidget(self.lbl_queue)
         self.pb_queue = ColorBar()
+        self.pb_queue.setMinimumWidth(40)
         qrow.addWidget(self.pb_queue, 1)
         gl.addLayout(qrow)
         stats.addWidget(gc, 1)
         # Cap the stats row: the gauge/sparkline are decorative at large sizes,
-        # and every pixel here is taken from the queue list above.
+        # and every pixel here is taken from the queue list above. The floor
+        # keeps the graphs readable; _apply_responsive() lowers the cap (and
+        # the log/queue floors) on short windows so nothing overlaps.
         sc.setMaximumHeight(150)
         gc.setMaximumHeight(150)
+        sc.setMinimumHeight(104)
+        gc.setMinimumHeight(104)
+        self._stats_cards = (sc, gc)
+        self._stats_layouts = (sg, gl)
         leftc.addLayout(stats)
 
         # ----- tools card: preview, reel, output
@@ -3920,20 +3949,58 @@ class MainWindow(QMainWindow):
         super().moveEvent(e)
         self._dock_live()
 
+    def _toggle_log(self, on):
+        self.log.setVisible(on)
+        self._apply_responsive()
+
+    def _apply_responsive(self):
+        """Short window / log open: shrink every vertical consumer together.
+
+        Opening the 150px log used to take its height out of the Speed/
+        Progress cards alone, squeezing them below their content so the
+        gauge/sparkline were occluded by the queue bar and text under them.
+        Now the log, queue floor, scrub preview, and stats cards all step
+        down together, and the graphs themselves scale to the card.
+        """
+        if not hasattr(self, "scrub") or not hasattr(self, "table"):
+            return
+        h = self.height()
+        log_open = hasattr(self, "log") and self.log.isVisible()
+        if h >= 880 and not log_open:
+            want, floor, log_h, stats_h = (160, 90), 180, 150, 150
+        elif h >= 880:
+            want, floor, log_h, stats_h = (160, 90), 150, 130, 140
+        elif h >= 700 and not log_open:
+            want, floor, log_h, stats_h = (128, 72), 135, 96, 124
+        elif h >= 700:
+            want, floor, log_h, stats_h = (128, 72), 120, 96, 124
+        elif not log_open:
+            want, floor, log_h, stats_h = (112, 63), 120, 76, 124
+        else:
+            want, floor, log_h, stats_h = (112, 63), 96, 76, 112
+        if (self.scrub.width(), self.scrub.height()) != want:
+            self.scrub.setFixedSize(*want)
+            self.scrub._paint()
+        if self.table.minimumHeight() != floor:
+            self.table.setMinimumHeight(floor)
+        if hasattr(self, "log") and self.log.height() != log_h:
+            self.log.setFixedHeight(log_h)
+        if hasattr(self, "_stats_cards"):
+            compact = stats_h < 150
+            for card_ in self._stats_cards:
+                card_.setMaximumHeight(stats_h)
+                card_.setMinimumHeight(min(112, stats_h))
+            sg, gl = self._stats_layouts
+            m = (14, 10, 14, 10) if compact else (20, 12, 20, 12)
+            sg.setContentsMargins(*m)
+            sg.setVerticalSpacing(3 if compact else 4)
+            gl.setContentsMargins(m[0], m[1], m[2], 10 if compact else 12)
+            gl.setSpacing(4 if compact else 6)
+            self.lbl_speed.setStyleSheet("font-size: 17pt;" if compact else "")
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        # Short window: shrink the scrub preview and the queue's floor together
-        # so the preview never overlaps the queue list.
-        if hasattr(self, "scrub") and hasattr(self, "table"):
-            if e.size().height() >= 880:
-                want, floor = (160, 90), 180
-            else:
-                want, floor = (128, 72), 135
-            if (self.scrub.width(), self.scrub.height()) != want:
-                self.scrub.setFixedSize(*want)
-                self.scrub._paint()
-            if self.table.minimumHeight() != floor:
-                self.table.setMinimumHeight(floor)
+        self._apply_responsive()
         QTimer.singleShot(0, self._dock_live)
 
     def changeEvent(self, e):
