@@ -2675,6 +2675,12 @@ def is_yaml(filename):
 
 
 def iw3_main(args):
+    # The selected GPU must also be torch's *current* device on this thread.
+    # Otherwise code that implicitly uses the current device (DLPack export
+    # to PyAV/NVENC, default-stream sync) fails on any non-zero GPU with
+    # "Can't export tensors on a different CUDA device index".
+    if args.gpu and args.gpu[0] >= 0 and torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu[0])
     assert not (args.rotate_left and args.rotate_right)
     assert (
         sum(
