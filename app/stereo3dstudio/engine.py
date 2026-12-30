@@ -157,6 +157,66 @@ def effective_settings(s, input_path):
     return s
 
 
+def _nvenc_can_encode(gpu, codec, pix_fmt, out_w, out_h):
+    """Whether gpu's NVENC block can encode this frame size / format.
+
+    Pascal/Volta NVENC (P100 included) tops out at 4096x4096 and has no
+    HEVC 10-bit encode; Turing and newer do 8192x8192 and 10-bit HEVC.
+    Exceeding the limit fails avcodec_open2 with a generic external-library
+    error, so this is checked up front instead of falling back to libx265.
+    """
+    try:
+        p = torch.cuda.get_device_properties(gpu)
+    except Exception:
+        return False
+    limit = 8192 if (p.major, p.minor) >= (7, 5) else 4096
+    if out_w > limit or out_h > limit:
+        return False
+    if codec == "hevc_nvenc" and pix_fmt in ("yuv420p10le", "p010le") and (p.major, p.minor) < (7, 5):
+        return False
+    return True
+
+
+def _packed_output_size(s, work_w, work_h, pad_mode):
+    """Packed output frame (w, h) for the layout, mirroring the UI estimate."""
+    eye_w, eye_h = work_w, work_h
+    if pad_mode == "16:9" and eye_w / max(1, eye_h) < 16 / 9 - 0.02:
+        eye_w += 2 * ((round(eye_h * 16 / 9) - eye_w) // 2)
+    layout = s["layout"]
+    if layout == DEPTH_ONLY:
+        return eye_w, eye_h
+    if layout.startswith(("Full SBS", "Cross", "RGB + Depth")):
+        return eye_w * 2, eye_h
+    if layout.startswith("Full Top"):
+        return eye_w, eye_h * 2
+    if layout.startswith("VR180"):
+        side = max(eye_w, eye_h)
+        side += side // 2
+        return (eye_w + 2 * ((side - eye_w) // 2)) * 2, eye_h + 2 * ((side - eye_h) // 2)
+    return eye_w, eye_h
+
+
+def _choose_encode_gpu(s, gpu, codec, out_w, out_h):
+    """(encode_gpu, note). Encoding normally runs on the compute GPU, but if
+    its NVENC block cannot handle the output (e.g. P100 compute with a
+    5120-wide Full SBS frame), encode on another GPU that can while compute
+    stays where the user put it. Frames then travel via CPU memory."""
+    if gpu < 0 or not codec.endswith("_nvenc") or not torch.cuda.is_available():
+        return gpu, ""
+    override = s.get("encode_gpu")
+    if override is not None and 0 <= int(override) < torch.cuda.device_count():
+        return int(override), ""
+    if _nvenc_can_encode(gpu, codec, s["pix_fmt"], out_w, out_h):
+        return gpu, ""
+    for other in range(torch.cuda.device_count()):
+        if other != gpu and _nvenc_can_encode(other, codec, s["pix_fmt"], out_w, out_h):
+            note = (f"NVENC on {torch.cuda.get_device_name(gpu)} cannot encode "
+                    f"{out_w}x{out_h}; encoding on {torch.cuda.get_device_name(other)} "
+                    f"instead (compute stays on {torch.cuda.get_device_name(gpu)}).")
+            return other, note
+    return gpu, ""
+
+
 def build_args(s, input_path, output_dir, preview=False):
     """Translate Stereo3D Studio settings dict -> iw3 argparse Namespace (without state)."""
     s = effective_settings(s, input_path)
@@ -190,6 +250,7 @@ def build_args(s, input_path, output_dir, preview=False):
     vf = ""
     pad_mode = "tblr"
     max_h = int(s.get("max_height", 1080) or 0)
+    work_w = work_h = 0
     info = _video_info(input_path)
     if info:
         src_w, src_h, sar, pix_fmt = info
@@ -253,7 +314,10 @@ def build_args(s, input_path, output_dir, preview=False):
         metadata=("filename" if s["metadata_in_name"] else None),
         **flags,
     )
-    return parser.parse_args([])
+    args = parser.parse_args([])
+    out_w, out_h = _packed_output_size(s, work_w, work_h, pad_mode) if work_w else (0, 0)
+    args.encode_gpu, args.encode_note = _choose_encode_gpu(s, gpu, codec, out_w, out_h)
+    return args
 
 
 # ---------------------------------------------------------------- model name in output file names
@@ -1020,7 +1084,11 @@ class Converter:
     def _convert_with_recovery(self, settings, input_path, output_dir, args):
         """Run iw3; on NVENC or GPU-memory failures retry with safer settings instead of failing."""
         gpu_retries = 0
+        encode_tried = set()
         while True:
+            if getattr(args, "encode_note", ""):
+                self.on_log(args.encode_note)
+                args.encode_note = ""
             try:
                 _META["comment"] = settings_comment(settings, path.basename(input_path))
                 _LIVE["depth_only"] = effective_settings(settings, input_path)["layout"] == DEPTH_ONLY
@@ -1037,9 +1105,21 @@ class Converter:
                     raise
                 msg = str(e).lower()
                 if "nvenc" in msg and settings["video_codec"].endswith("nvenc"):
-                    fallback = "libx265" if "hevc" in settings["video_codec"] else "libx264"
-                    self.on_log(f"NVENC could not start ({e}). Retrying with {fallback}…")
-                    settings = dict(settings, video_codec=fallback, enc_preset="medium")
+                    # Before giving up on hardware encoding (libx265 at full
+                    # size can take ~27h for a 60s preview), try NVENC on
+                    # another GPU: the compute GPU's NVENC block may simply
+                    # not support this frame size/format (P100: max 4096).
+                    encode_tried.add(getattr(args, "encode_gpu", settings.get("gpu", 0)))
+                    others = [i for i in range(torch.cuda.device_count())
+                              if i not in encode_tried] if torch.cuda.is_available() else []
+                    if others:
+                        self.on_log(f"NVENC could not start ({e}). Retrying with NVENC on "
+                                    f"{torch.cuda.get_device_name(others[0])}…")
+                        settings = dict(settings, encode_gpu=others[0])
+                    else:
+                        fallback = "libx265" if "hevc" in settings["video_codec"] else "libx264"
+                        self.on_log(f"NVENC could not start ({e}). Retrying with {fallback}…")
+                        settings = dict(settings, video_codec=fallback, enc_preset="medium")
                 elif self.is_gpu_memory_error(e) and gpu_retries < 2:
                     gpu_retries += 1
                     if gpu_retries == 1:
