@@ -3697,6 +3697,8 @@ class MainWindow(QMainWindow):
         self._run_next()
 
     def _run_next(self):
+        self._stopping = False
+        self.btn_stop.setText("Stop")
         if not self._pending:
             return False
         i, p, out, *opts = self._pending.pop(0)
@@ -3707,15 +3709,28 @@ class MainWindow(QMainWindow):
         return True
 
     def stop(self):
+        if getattr(self, "_stopping", False):
+            return
         self._pending = []
-        self.converter.stop()
+        self._stopping = True
+        self.paused = False
+        self.btn_pause.setText("Pause")
+        self.btn_stop.setText("Stopping…")
+        self.btn_stop.setEnabled(False)
+        self.btn_pause.setEnabled(False)
         self.lbl_cur.setText("Stopping…")
+        self.append_log("Stop requested — finishing the current frame, then stopping.")
+        self.converter.stop()
 
     def toggle_pause(self):
+        if getattr(self, "_stopping", False):
+            return
         self.paused = not self.paused
         self.converter.pause(self.paused)
         self.btn_pause.setText("Resume" if self.paused else "Pause")
-        self.lbl_cur.setText("Paused" if self.paused else self.lbl_cur.text())
+        self.lbl_cur.setText("Paused — press Resume to continue" if self.paused
+                             else "Resuming…")
+        self.append_log("Paused." if self.paused else "Resumed.")
 
     def on_progress(self, phase, desc, n, total):
         now = time.time()
@@ -3737,7 +3752,12 @@ class MainWindow(QMainWindow):
                 self._rate = (now, n, fps)
                 self.speed_line.push(fps)
             label = desc or "Converting"
-            self.lbl_cur.setText(f"{label[:48]} — frame {n:,} / {total:,}")
+            if getattr(self, "_stopping", False):
+                self.lbl_cur.setText("Stopping…")
+            elif getattr(self, "paused", False):
+                self.lbl_cur.setText("Paused — press Resume to continue")
+            else:
+                self.lbl_cur.setText(f"{label[:48]} — frame {n:,} / {total:,}")
             if fps > 0:
                 self.lbl_speed.setText(f"{fps:.1f}<span style='font-size:12pt;font-weight:600;color:{MUTED}'>"
                                        f"&nbsp;fps</span>")
@@ -3782,6 +3802,8 @@ class MainWindow(QMainWindow):
             self._set_status(r, status, info)
 
     def on_done(self, stopped):
+        self._stopping = False
+        self.btn_stop.setText("Stop")
         self._fill_models()                            # e.g. drop "downloads on first use" once Lotus is here
         if stopped:
             for item_id, *_ in getattr(self, "_pending", []):
@@ -3924,8 +3946,12 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, APP_NAME, "A conversion is running. Stop it and quit?") != QMessageBox.Yes:
                 e.ignore()
                 return
+            self._pending = []
             self.converter.stop()
-            self.converter.thread.join(timeout=10)
+            # brief grace period only; the worker is a daemon thread and the
+            # stop path no longer flushes the encoder, so this should return
+            # quickly. Never freeze the window for 10s on quit.
+            self.converter.thread.join(timeout=3)
         self._saved_json = None
         self.save_settings()
         e.accept()
