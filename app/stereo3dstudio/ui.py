@@ -2265,7 +2265,8 @@ class MainWindow(QMainWindow):
 
         for _sig in (self.sp_crf.spin.valueChanged, self.cb_codec.currentIndexChanged,
                      self.cb_layout.currentIndexChanged, self.cb_maxh.currentIndexChanged,
-                     self.sp_fps.valueChanged, self.ck_srcfps.toggled):
+                     self.sp_fps.valueChanged, self.ck_srcfps.toggled,
+                     self.cb_pix.currentIndexChanged, self.ck_pad169.toggled):
             _sig.connect(lambda *_: self._update_estimate())
         self._update_estimate()
 
@@ -3133,12 +3134,15 @@ class MainWindow(QMainWindow):
             self._dur = E.video_duration(self.items[r]["path"])
         self._src_w = self._src_h = 0
         self._src_fps = 0.0
+        self._src_sar = 1.0
         if r >= 0 and self.items[r]["type"] == "Video":
             try:
                 import av as _av
                 with _av.open(self.items[r]["path"]) as _c:
                     _st = _c.streams.video[0]
                     self._src_w, self._src_h = int(_st.width), int(_st.height)
+                    _sar = _st.sample_aspect_ratio
+                    self._src_sar = float(_sar) if _sar else 1.0
                     _fr = _st.average_rate or _st.base_rate
                     self._src_fps = float(_fr) if _fr else 0.0
             except Exception:
@@ -3159,10 +3163,44 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_ptime.setText("—")
 
+    def _estimate_source(self):
+        """(w, h, sar, fps, duration, label) for the size estimate: the selected
+        video, else the first queued video, else an example sized by the
+        Processing size setting (never a silent 1080p assumption)."""
+        if getattr(self, "_src_w", 0) and getattr(self, "_src_h", 0):
+            return (self._src_w, self._src_h, getattr(self, "_src_sar", 1.0) or 1.0,
+                    getattr(self, "_src_fps", 0.0), getattr(self, "_dur", 0) or 0, "selected")
+        for it in getattr(self, "items", []):
+            if it.get("type") != "Video":
+                continue
+            cache = getattr(self, "_est_cache", None)
+            if cache and cache[0] == it["path"]:
+                return cache[1]
+            try:
+                import av as _av
+                with _av.open(it["path"]) as _c:
+                    _st = _c.streams.video[0]
+                    _sar = _st.sample_aspect_ratio
+                    _fr = _st.average_rate or _st.base_rate
+                    info = (int(_st.width), int(_st.height),
+                            float(_sar) if _sar else 1.0,
+                            float(_fr) if _fr else 0.0,
+                            E.video_duration(it["path"]), "queued")
+                self._est_cache = (it["path"], info)
+                return info
+            except Exception:
+                break
+        maxh = int(self.cb_maxh.currentData() or 0)
+        h = maxh or 2160
+        return (round(h * 16 / 9 / 2) * 2, h, 1.0, 30.0, 0,
+                f"example {h}p source, no video queued")
+
     def _update_estimate(self):
-        """Rough output-size estimate from CRF, codec, layout, processing size,
-        fps and the selected video's duration. Content-dependent: treat as
-        an order-of-magnitude guide, shown as a range."""
+        """Rough output-size estimate. Uses the ACTUAL packed output dimensions:
+        source size capped by Processing size (same math as engine.build_args),
+        16:9 eye padding, then the layout packing (Full SBS doubles width,
+        Full Top-Bottom doubles height, VR180 squares each eye, half layouts
+        keep the frame size). Content-dependent: shown as a range."""
         lbl = getattr(self, "lbl_est", None)
         if lbl is None:
             return
@@ -3171,44 +3209,64 @@ class MainWindow(QMainWindow):
             codec = str(self.cb_codec.currentData() or "")
             layout = self.cb_layout.currentText()
             maxh = int(self.cb_maxh.currentData() or 0)
-            src_w = getattr(self, "_src_w", 0) or 1920
-            src_h = getattr(self, "_src_h", 0) or 1080
-            h = min(src_h, maxh) if maxh else src_h
-            w = max(2, round(src_w * h / max(1, src_h)))
-            factor = 1.0
+            src_w, src_h, sar, fps, dur, src_label = self._estimate_source()
+            # per-eye working size, mirroring engine.build_args
+            work_h = min(src_h, maxh) if maxh else src_h
+            work_h -= work_h % 2
+            work_w = max(2, round(src_w * sar * work_h / max(1, src_h) / 2) * 2)
+            eye_w, eye_h = work_w, work_h
+            if (self.ck_pad169.isChecked()
+                    and layout.startswith(("Half SBS", "Full SBS", "Half Top", "Full Top", "Cross"))
+                    and eye_w / max(1, eye_h) < 16 / 9 - 0.02):
+                eye_w += 2 * ((round(eye_h * 16 / 9) - eye_w) // 2)
+            # packed output frame size for the layout
             if layout.startswith(("Full SBS", "Cross", "RGB + Depth")):
-                factor = 2.0
+                out_w, out_h = eye_w * 2, eye_h
             elif layout.startswith("Full Top"):
-                factor = 2.0
+                out_w, out_h = eye_w, eye_h * 2
             elif layout.startswith("VR180"):
-                factor = 8.0
-            fps = getattr(self, "_src_fps", 0) or 30.0
+                side = max(eye_w, eye_h)
+                side += side // 2
+                ew = eye_w + 2 * ((side - eye_w) // 2)
+                eh = eye_h + 2 * ((side - eye_h) // 2)
+                out_w, out_h = ew * 2, eh
+            else:   # Half SBS/TB, Half RGB+Depth, Depth only, Anaglyph: frame size kept
+                out_w, out_h = eye_w, eye_h
+            fps = fps or 30.0
             if not self.ck_srcfps.isChecked():
                 fps = min(fps, float(self.sp_fps.value() or fps))
-            dur = getattr(self, "_dur", 0) or 0
             if codec in ("utvideo", "ffv1"):
-                mbps = w * h * factor * fps * 12 / 1e6   # ~lossless, very rough
+                mbps = out_w * out_h * fps * 12 / 1e6   # ~lossless, very rough
                 note = "lossless codec"
             else:
                 bpp = 0.15 * (2 ** ((20 - crf) / 6.0))   # x264 CRF20 baseline; +/-6 CRF ~ x2 size
-                if "265" in codec or "hevc" in codec:
+                if codec == "libx265":
                     bpp *= 0.65
-                elif "nvenc" in codec:
+                elif codec == "hevc_nvenc":
+                    bpp *= 0.85
+                elif codec == "h264_nvenc":
                     bpp *= 1.3
-                mbps = w * h * factor * fps * bpp / 1e6
+                elif codec == "libopenh264":
+                    bpp *= 1.2
+                pix = self.cb_pix.currentText()
+                if pix in ("yuv444p", "rgb24"):
+                    bpp *= 1.5
+                elif pix == "yuv420p10le":
+                    bpp *= 1.1
+                mbps = out_w * out_h * fps * bpp / 1e6
                 note = f"CRF {crf}"
             def fmt_mb(mb):
                 return f"{mb/1024:.2f} GB" if mb >= 1024 else f"{mb:.0f} MB"
             per_min = mbps * 60 / 8
+            head = (f"Est. output {out_w}x{out_h} \u00b7 {layout.split(' (')[0]} \u00b7 "
+                    f"{note} \u00b7 {codec} \u00b7 {fps:.2f} fps: ")
             if dur > 0:
                 total = mbps * dur / 8
-                lbl.setText(f"Est. ({note}, {w}x{h}, {fps:.2f} fps): "
-                            f"~{fmt_mb(total*0.6)}\u2013{fmt_mb(total*1.6)} for selected "
+                lbl.setText(head + f"~{fmt_mb(total*0.6)}\u2013{fmt_mb(total*1.6)} for {src_label} "
                             f"{int(dur//60)}:{int(dur%60):02d}  (~{fmt_mb(per_min)}/min, rough)")
             else:
-                lbl.setText(f"Est. ({note}, {w}x{h}, {fps:.0f} fps): "
-                            f"~{fmt_mb(per_min*0.6)}\u2013{fmt_mb(per_min*1.6)}/min "
-                            f"(select a video for a total; rough)")
+                lbl.setText(head + f"~{fmt_mb(per_min*0.6)}\u2013{fmt_mb(per_min*1.6)}/min "
+                            f"({src_label}; rough)")
         except Exception:
             lbl.setText("")
 
@@ -3249,6 +3307,7 @@ class MainWindow(QMainWindow):
                                     and (has_videos if self.ck_moments_all.isChecked() else sel_video))
         for b in (self.btn_add, self.btn_add_dir, self.btn_remove, self.btn_clear):
             b.setEnabled(not self.converter.running())
+        self._update_estimate()
 
     def conversion_preview(self):
         r = self._selected_row()
