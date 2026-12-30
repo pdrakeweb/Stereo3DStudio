@@ -117,7 +117,12 @@ def plan_segments(total_frames, boundaries, fps, num_gpus=2, target_sec=45.0,
 
 
 def probe_video(input_path):
-    """(duration_sec, fps, has_audio) via PyAV, or None."""
+    """(duration_sec, fps, has_audio, nb_frames) via PyAV, or None.
+
+    nb_frames is the container's declared video frame count (0 if absent);
+    it is more reliable than duration*fps, whose rounding can leave the
+    final segment expecting a frame that does not exist.
+    """
     try:
         import av
         with av.open(input_path) as c:
@@ -128,7 +133,7 @@ def probe_video(input_path):
                 duration = c.duration / 1_000_000
             elif st.duration and st.time_base:
                 duration = float(st.duration * st.time_base)
-            return duration, fps, len(c.streams.audio) > 0
+            return duration, fps, len(c.streams.audio) > 0, int(st.frames or 0)
     except Exception:
         return None
 
@@ -482,10 +487,13 @@ class MultiGPUConverter:
         if not probe or probe[0] <= 0 or probe[1] <= 0:
             log("Multi-GPU: could not probe the video; using single GPU.")
             return False
-        duration, src_fps, _has_audio = probe
+        duration, src_fps, _has_audio, nb_frames = probe
         out_fps = src_fps if settings.get("keep_source_fps") else min(
             src_fps, float(settings.get("max_fps") or src_fps))
-        total_frames = int(round(duration * out_fps))
+        if nb_frames > 0 and src_fps > 0:
+            total_frames = int(round(nb_frames * out_fps / src_fps))
+        else:
+            total_frames = int(round(duration * out_fps))
         if total_frames < int(out_fps * 20):
             log("Multi-GPU: video is short; using single GPU.")
             return False
