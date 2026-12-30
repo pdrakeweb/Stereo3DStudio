@@ -26,7 +26,7 @@ from iw3.depth_model_factory import get_all_depth_models, is_depth_aa_supported
 from nunif.utils.video import VIDEO_EXTENSIONS, has_nvenc
 from nunif.utils.image_loader import IMG_EXTENSIONS
 
-from .settings import LAYOUTS, DEPTH_MODEL_ORDER, DEPTH_ONLY
+from .settings import LAYOUTS, DEPTH_MODEL_ORDER, DEPTH_ONLY, INPAINT_METHODS, inpaint_quality
 import iw3.utils as _iw3_utils
 
 # iw3 names Half SBS files "<name>_LR". Windows Media Player treats that tag specially and shows
@@ -281,6 +281,16 @@ def build_args(s, input_path, output_dir, preview=False):
         depth_model=s["depth_model"],
         resolution=(int(s["resolution"]) or None),
         method=s["method"],
+        # Inpaint slider (inpaint methods only): model run width (holes composited back
+        # at full resolution), temporal overlap, and mask dilation for the chosen stop.
+        inpaint_max_width=(inpaint_quality(s.get("inpaint_quality", 4))["max_width"]
+                           if s["method"] in INPAINT_METHODS else None),
+        inpaint_overlap_frames=(inpaint_quality(s.get("inpaint_quality", 4))["overlap"]
+                                if s["method"] in INPAINT_METHODS else None),
+        mask_inner_dilation=(inpaint_quality(s.get("inpaint_quality", 4))["mask_inner_dilation"]
+                             if s["method"] in INPAINT_METHODS else 0),
+        mask_outer_dilation=(inpaint_quality(s.get("inpaint_quality", 4))["mask_outer_dilation"]
+                             if s["method"] in INPAINT_METHODS else 0),
         divergence=float(s["divergence"]),
         convergence=float(s["convergence"]),
         foreground_scale=float(s["foreground_scale"]),
