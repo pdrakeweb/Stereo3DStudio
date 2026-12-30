@@ -61,7 +61,10 @@ class DepthPro2Model(BaseDepthModel):
         cfg = PRESETS[preset]
         if resolution:
             self.short_side = max(256, int(resolution))
-        precision = torch.float32 if device.type == "cpu" else torch.bfloat16
+        # BF16 needs Ampere+ (sm_80); Pascal (P100) has no BF16 path, so use
+        # FP32 there - same quality, slower. Ampere/Ada/Blackwell unchanged.
+        precision = torch.bfloat16 if (device.type == "cuda"
+                                       and torch.cuda.get_device_properties(device).major >= 8) else torch.float32
         # No focal-length head: iw3 only needs relative depth, so its extra download is skipped.
         model = DepthPro2(
             backbone_preset=cfg.backbone_preset,
