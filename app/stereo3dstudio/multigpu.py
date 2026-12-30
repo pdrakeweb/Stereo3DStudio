@@ -32,6 +32,36 @@ from os import path
 WARMUP_FRAMES = 60
 
 
+def select_gpus(available, selected, primary):
+    """Ordered GPU ids for a split job.
+
+    available: CUDA device ids present. selected: the user's multi-select
+    (settings["multi_gpu_devices"]); None means every available GPU, a list
+    means exactly those ids (stale/unknown ids are dropped). The primary
+    Device goes first so it gets the largest segment; if the primary was
+    not selected, the first selected GPU leads instead.
+    """
+    available = [int(i) for i in available]
+    if selected is None:
+        chosen = list(available)
+    else:
+        wanted = set()
+        for value in selected:
+            try:
+                wanted.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        chosen = [i for i in available if i in wanted]
+    try:
+        primary = int(primary)
+    except (TypeError, ValueError):
+        primary = chosen[0] if chosen else 0
+    if primary in chosen:
+        chosen.remove(primary)
+        chosen.insert(0, primary)
+    return chosen
+
+
 class Segment:
     __slots__ = ("index", "start", "end", "warmup_start", "scene_start")
 
@@ -356,7 +386,8 @@ def _settings_key(settings, input_path):
     st = os.stat(input_path)
     blob = json.dumps({k: settings.get(k) for k in sorted(settings)
                        if k not in ("gpu", "output_dir", "preset", "settings_tab",
-                                    "reel_moments", "multi_gpu")},
+                                    "reel_moments", "multi_gpu",
+                                    "multi_gpu_devices")},
                       sort_keys=True, default=str)
     h = hashlib.sha256()
     h.update(path.abspath(input_path).encode())
@@ -498,8 +529,14 @@ class MultiGPUConverter:
             log("Multi-GPU: video is short; using single GPU.")
             return False
 
-        primary = int(settings.get("gpu", 0))
-        gpus = [primary] + [i for i in range(torch.cuda.device_count()) if i != primary]
+        gpus = select_gpus(range(torch.cuda.device_count()),
+                           settings.get("multi_gpu_devices"),
+                           settings.get("gpu", 0))
+        if len(gpus) < 2:
+            log("Multi-GPU: fewer than two GPUs selected for the split "
+                "(GPU tab); using single GPU.")
+            return False
+        primary = gpus[0]
         names = {i: torch.cuda.get_device_name(i) for i in gpus}
 
         # Scene boundaries once, in the coordinator (cache-aware). Workers
