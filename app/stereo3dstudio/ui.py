@@ -2353,6 +2353,10 @@ class MainWindow(QMainWindow):
         for b_ in (self.btn_add_moment, self.btn_clear_moments, self.btn_delete_moment,
                    self.btn_zoom_reset):
             b_.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            b_.setStyleSheet("padding: 7px 8px;")       # narrower, so the row fits at minimum window width
+        for b_ in (self.btn_undo_moment, self.btn_redo_moment,
+                   self.btn_zoom_out, self.btn_zoom_in):
+            b_.setFixedWidth(36)
         self.lbl_moments.setMinimumWidth(0)
         self.lbl_moments.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         mrow1 = QHBoxLayout()
