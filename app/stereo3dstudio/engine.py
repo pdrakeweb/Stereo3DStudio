@@ -321,7 +321,11 @@ def build_args(s, input_path, output_dir, preview=False):
         recursive=bool(s["recursive"]) and path.isdir(input_path),
         resume=False,                 # always render from scratch; never skip/continue by file name
         disable_scene_cache=False,    # cache keyed by abspath+size+mtime+max_fps (iw3 scene_boundary_cache)
-        skip_error=True,
+        # Never skip because a stale _error_ partial exists from an earlier
+        # failed attempt: iw3 would silently return and the job would report
+        # Done in a fraction of a second with no output file (2026-12-31).
+        # Errors must also surface, not be swallowed per-file.
+        skip_error=False,
         metadata=("filename" if s["metadata_in_name"] else None),
         **flags,
     )
@@ -1130,7 +1134,29 @@ class Converter:
                 except Exception as e:
                     _LIVE["title"] = None
                     self.on_log(f"Title skipped: {e}")
+                # Completion check: a video job must never report Done with
+                # no output file. Record the expected destination first
+                # (the name picker adds _01 etc. once the file exists).
+                expected = None
+                if classify(input_path) == "Video":
+                    expected = path.join(
+                        output_dir,
+                        _make_output_filename(path.basename(input_path), args, video=True))
+                    error_partial = path.join(
+                        output_dir, "_error_" + path.basename(expected))
+                    if path.exists(error_partial):
+                        self.on_log(
+                            "A partial file from an earlier failed attempt exists "
+                            f"({path.basename(error_partial)}); rendering from scratch. "
+                            "The partial is kept.")
                 iw3_main(args)
+                if expected is not None and not self.stop_event.is_set():
+                    size = path.getsize(expected) if path.exists(expected) else 0
+                    if size < 1024:
+                        raise RuntimeError(
+                            "Conversion produced no output file "
+                            f"(expected {expected}). The job was not completed; "
+                            "check the log above for the reason.")
                 return
             except Exception as e:
                 if self.stop_event.is_set():
