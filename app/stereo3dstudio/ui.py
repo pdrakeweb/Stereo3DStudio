@@ -2983,7 +2983,7 @@ class MainWindow(QMainWindow):
 
     def _tab_perf(self):
         scroll, g = self._form()
-        self.cb_gpu = self._row(g, "Device", QComboBox())
+        self.cb_gpu = self._row(g, "Primary Device", QComboBox())
         for i, label in E.list_gpus():
             self.cb_gpu.addItem(label, i)
         self.sp_batch = self._row(g, "Batch size", SliderSpin(1, 32, 1, 0), "Frames processed at once. Lower if you run out of VRAM.")
@@ -3007,7 +3007,7 @@ class MainWindow(QMainWindow):
         mg = QVBoxLayout(self.multigpu_box)
         mg.setContentsMargins(24, 0, 0, 0)
         mg.setSpacing(4)
-        mg.addWidget(QLabel("GPUs for split (select at least two):"))
+        mg.addWidget(QLabel("GPUs for split (Primary Device always included; select at least one more):"))
         self.ck_multigpu_devices = []
         for i, label in E.list_gpus():
             if i < 0:
@@ -3015,6 +3015,7 @@ class MainWindow(QMainWindow):
             ck = QCheckBox(f"GPU {i}: {label}")
             ck.setChecked(True)
             ck.setProperty("gpu_id", i)
+            ck.setProperty("gpu_label", f"GPU {i}: {label}")
             ck.toggled.connect(lambda *_: self._update_multigpu_hint())
             mg.addWidget(ck)
             self.ck_multigpu_devices.append(ck)
@@ -3025,8 +3026,10 @@ class MainWindow(QMainWindow):
         self.lbl_multigpu_hint.setWordWrap(True)
         mg.addWidget(self.lbl_multigpu_hint)
         self.ck_multigpu.toggled.connect(
-            lambda on: (self.multigpu_box.setEnabled(on),
+            lambda on: (self.multigpu_box.setVisible(on),
                         self._update_multigpu_hint()))
+        self.cb_gpu.currentIndexChanged.connect(
+            lambda *_: self._sync_multigpu_primary())
         self.ck_awake = QCheckBox("Keep the PC awake while converting")
         self.ck_awake.setToolTip("Stops Windows from going to sleep during a conversion, so long renders don't stall. "
                                  "The screen can still turn off. Normal sleep returns when the queue finishes.")
@@ -3034,17 +3037,49 @@ class MainWindow(QMainWindow):
             g.addWidget(c, g.rowCount(), 1)
         g.addWidget(self.multigpu_box, g.rowCount(), 1)
         g.addWidget(self.ck_awake, g.rowCount(), 1)
-        self.multigpu_box.setEnabled(self.ck_multigpu.isChecked())
-        self._update_multigpu_hint()
+        self.multigpu_box.setVisible(self.ck_multigpu.isChecked())
+        self._sync_multigpu_primary()
         b_free = QPushButton("Unload model from VRAM")
         b_free.clicked.connect(lambda: (self.converter.free_model(), self.append_log("Model unloaded.")))
         g.addWidget(b_free, g.rowCount(), 1, Qt.AlignLeft)
         g.setRowStretch(g.rowCount(), 1)
         return scroll
 
+    def _primary_gpu_id(self):
+        try:
+            primary = int(self.cb_gpu.currentData())
+        except (TypeError, ValueError):
+            return None
+        return primary if primary >= 0 else None
+
+    def _sync_multigpu_primary(self):
+        """The Primary Device is always in the split list, locked on.
+
+        Its checkbox stays checked and disabled; changing Primary Device
+        moves the lock to the new primary and includes it."""
+        if not hasattr(self, "ck_multigpu_devices"):
+            return
+        primary = self._primary_gpu_id()
+        for ck in self.ck_multigpu_devices:
+            is_primary = ck.property("gpu_id") == primary
+            if is_primary:
+                ck.setChecked(True)
+            ck.setEnabled(not is_primary)
+            label = ck.property("gpu_label") or ck.text()
+            ck.setText(label + " (Primary Device)" if is_primary else label)
+            ck.setToolTip("Primary Device is always included in the split."
+                          if is_primary else "")
+        self._update_multigpu_hint()
+
     def _selected_multigpu_devices(self):
-        return [ck.property("gpu_id") for ck in self.ck_multigpu_devices
-                if ck.isChecked()]
+        selected = [ck.property("gpu_id") for ck in self.ck_multigpu_devices
+                    if ck.isChecked()]
+        primary = self._primary_gpu_id()
+        if primary is not None and primary not in selected and any(
+                ck.property("gpu_id") == primary
+                for ck in self.ck_multigpu_devices):
+            selected.append(primary)
+        return selected
 
     def _multigpu_devices_value(self):
         """Settings value for the split GPU multi-select.
@@ -3063,7 +3098,8 @@ class MainWindow(QMainWindow):
         wanted = None if value is None else set(value)
         for ck in self.ck_multigpu_devices:
             ck.setChecked(wanted is None or ck.property("gpu_id") in wanted)
-        self._update_multigpu_hint()
+        # Legacy subsets may omit the primary; it is always included.
+        self._sync_multigpu_primary()
 
     def _update_multigpu_hint(self):
         if not hasattr(self, "lbl_multigpu_hint"):
@@ -3071,12 +3107,14 @@ class MainWindow(QMainWindow):
         n = len(self._selected_multigpu_devices())
         if self.ck_multigpu.isChecked() and n < 2:
             self.lbl_multigpu_hint.setText(
-                "Fewer than two GPUs selected — the split will fall back to "
-                "the single Device above.")
+                "Select at least one more GPU — with only the Primary "
+                "Device selected, the split falls back to single GPU.")
         elif n == len(self.ck_multigpu_devices) and n:
-            self.lbl_multigpu_hint.setText("All GPUs selected.")
+            self.lbl_multigpu_hint.setText(
+                "All GPUs selected. Primary Device is always included.")
         else:
-            self.lbl_multigpu_hint.setText(f"{n} GPUs selected.")
+            self.lbl_multigpu_hint.setText(
+                f"{n} GPUs selected. Primary Device is always included.")
 
     # ---------- settings <-> widgets
     def _set_combo_data(self, cb, value):
@@ -3130,7 +3168,7 @@ class MainWindow(QMainWindow):
         self.ck_lowvram.setChecked(s["low_vram"])
         self.ck_stream.setChecked(s["cuda_stream"])
         self.ck_multigpu.setChecked(bool(s.get("multi_gpu", False)))
-        self.multigpu_box.setEnabled(self.ck_multigpu.isChecked())
+        self.multigpu_box.setVisible(self.ck_multigpu.isChecked())
         self._apply_multigpu_devices(s.get("multi_gpu_devices"))
         self.ck_recursive.setChecked(s["recursive"])
         self._set_combo_data(self.cb_imgout, s.get("image_output", "single"))
