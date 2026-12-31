@@ -37,9 +37,9 @@ def select_gpus(available, selected, primary):
 
     available: CUDA device ids present. selected: the user's multi-select
     (settings["multi_gpu_devices"]); None means every available GPU, a list
-    means exactly those ids (stale/unknown ids are dropped). The primary
-    Device goes first so it gets the largest segment; if the primary was
-    not selected, the first selected GPU leads instead.
+    means those ids (stale/unknown ids are dropped). The Primary Device is
+    always included and goes first so it gets the largest segment, even if
+    a legacy saved subset omitted it.
     """
     available = [int(i) for i in available]
     if selected is None:
@@ -56,8 +56,9 @@ def select_gpus(available, selected, primary):
         primary = int(primary)
     except (TypeError, ValueError):
         primary = chosen[0] if chosen else 0
-    if primary in chosen:
-        chosen.remove(primary)
+    if primary in available:
+        if primary in chosen:
+            chosen.remove(primary)
         chosen.insert(0, primary)
     return chosen
 
