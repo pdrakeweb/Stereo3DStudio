@@ -294,6 +294,7 @@ def build_args(s, input_path, output_dir, preview=False):
         divergence=float(s["divergence"]),
         convergence=float(s["convergence"]),
         foreground_scale=float(s["foreground_scale"]),
+        depth_detail_boost=float(s.get("depth_detail_boost", 0.0)),
         edge_dilation=int(s["edge_dilation"]),
         ipd_offset=float(s["ipd_offset"]),
         synthetic_view=s["synthetic_view"],
