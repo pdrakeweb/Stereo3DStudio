@@ -2708,6 +2708,12 @@ class MainWindow(QMainWindow):
                                  "0 = everything pops out of the screen, 1 = everything sits behind it.")
         self.sl_fg = self._row(g, "Foreground boost", SliderSpin(-3.0, 3.0, 0.5, 1),
                                "Positive makes people/near objects rounder. Good for photos; keep 0 for video.")
+        self.sl_detail = self._row(
+            g, "Depth detail boost",
+            SliderSpin(0.0, 2.0, 0.05, 2,
+                       left_label="0 \u00b7 off", right_label="2 \u00b7 strongest"),
+            "Amplifies small depth relief such as facial features. "
+            "0 is off. Start near 0.5 for flat faces; too much exaggerates noise and texture.")
         self.sl_edge = self._row(g, "Edge fix", SliderSpin(0, 20, 1, 0),
                                  "Reduces halos at object edges. 2 is default, 4 is most comfortable.")
         self.sl_ipd = self._row(g, "IPD offset", SliderSpin(0.0, 10.0, 0.5, 1),
@@ -3139,6 +3145,7 @@ class MainWindow(QMainWindow):
         self.sl_div.setValue(s["divergence"])
         self.sl_conv.setValue(s["convergence"])
         self.sl_fg.setValue(s["foreground_scale"])
+        self.sl_detail.setValue(float(s.get("depth_detail_boost", 0.0)))
         self.sl_edge.setValue(s["edge_dilation"])
         self.sl_ipd.setValue(s["ipd_offset"])
         self._set_combo_data(self.cb_synth, s["synthetic_view"])
@@ -3208,6 +3215,7 @@ class MainWindow(QMainWindow):
             "divergence": round(self.sl_div.value(), 3),
             "convergence": round(self.sl_conv.value(), 3),
             "foreground_scale": round(self.sl_fg.value(), 2),
+            "depth_detail_boost": round(self.sl_detail.value(), 2),
             "edge_dilation": int(self.sl_edge.value()),
             "ipd_offset": round(self.sl_ipd.value(), 2),
             "synthetic_view": self.cb_synth.currentData(),
@@ -3299,6 +3307,8 @@ class MainWindow(QMainWindow):
         inpaint = method in S.INPAINT_METHODS
         for w in (self.cb_model, self.cb_res):
             self._set_row_visible(w, not sharp)
+        # SHARP builds its own 3D geometry; there is no depth map to boost.
+        self._set_row_visible(self.sl_detail, not sharp)
         self.ck_tta.setVisible(not sharp)
         self._set_row_visible(self.cb_sharp, sharp)
         self.ck_sharp_stab.setVisible(sharp)
