@@ -89,11 +89,53 @@ def to_pil_image(rgb, alpha=None):
     return im
 
 
-def apply_rgbd(im, depth, mapper):
+def boost_depth_detail(depth, gain):
+    """Amplify local depth relief: depth + gain * (depth - blur(depth)).
+
+    Runs on the normalized, EMA-steadied, mapper-adjusted depth right before
+    the warp, so gain is in final disparity terms and scene-scale gradients
+    (which the blur follows) are almost unchanged while facial-feature-scale
+    relief grows by about 1 + gain. Blur sigma scales with frame size
+    (min(H, W) / 60, clamped 2..32 px) so the targeted feature scale is the
+    same fraction of the frame at any resolution. The detail term passes a
+    soft limiter (0.06 * tanh(detail / 0.06) in normalized depth units) so
+    silhouette steps cannot overshoot without bound, and the result is
+    clamped to 0..1. Gain 0 returns the input unchanged.
+    """
+    if not gain or gain <= 0:
+        return depth
+    squeeze = depth.ndim == 3
+    d = depth.unsqueeze(0) if squeeze else depth
+    h, w = d.shape[-2:]
+    sigma = max(2.0, min(32.0, min(h, w) / 60.0))
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    x = torch.arange(-radius, radius + 1, dtype=d.dtype, device=d.device)
+    kernel = torch.exp(-(x ** 2) / (2.0 * sigma ** 2))
+    kernel = kernel / kernel.sum()
+    channels = d.shape[1]
+    pad = (min(radius, w - 1), min(radius, w - 1), min(radius, h - 1), min(radius, h - 1))
+    padded = F.pad(d, pad, mode="reflect")
+    kx = kernel.view(1, 1, 1, -1).expand(channels, 1, 1, -1)
+    ky = kernel.view(1, 1, -1, 1).expand(channels, 1, -1, 1)
+    blurred = F.conv2d(padded, kx, groups=channels)
+    blurred = F.conv2d(blurred, ky, groups=channels)
+    # Reflect padding narrower than the kernel (tiny frames) leaves a border
+    # strip; crop/pad back to the depth size before subtracting.
+    if blurred.shape[-2:] != d.shape[-2:]:
+        bh, bw = blurred.shape[-2:]
+        blurred = F.pad(blurred, (0, w - bw, 0, h - bh), mode="replicate")[:, :, :h, :w]
+    detail = d - blurred
+    detail = 0.06 * torch.tanh(detail / 0.06)
+    out = torch.clamp(d + gain * detail, 0.0, 1.0)
+    return out.squeeze(0) if squeeze else out
+
+
+def apply_rgbd(im, depth, mapper, depth_detail_boost=0.0):
     height, width = im.shape[-2:]
     left_eye = im
     if mapper is not None:
         depth = get_mapper(mapper)(depth)
+    depth = boost_depth_detail(depth, depth_detail_boost)
 
     if depth.ndim == 3:
         right_eye = F.interpolate(depth.unsqueeze(0), (height, width), mode="bicubic", antialias=True).squeeze(0)
@@ -345,6 +387,8 @@ def apply_divergence(depth, im, args, side_model, reset_pts=None):
     else:
         convergence = args.convergence
         depth = get_mapper(args.mapper)(depth)
+
+    depth = boost_depth_detail(depth, getattr(args, "depth_detail_boost", 0.0))
 
     if args.method == "NULL":
         left_eye, right_eye = im.clone(), im.clone()
@@ -618,7 +662,7 @@ def process_image(
             x = x * alpha + 1.0 * (1.0 - alpha)
 
         if args.rgbd or args.half_rgbd:
-            left_eye, right_eye = apply_rgbd(x, depth, mapper=args.mapper)
+            left_eye, right_eye = apply_rgbd(x, depth, mapper=args.mapper, depth_detail_boost=getattr(args, "depth_detail_boost", 0.0))
             left_eye = autocrop.uncrop(left_eye)
             right_eye = autocrop.uncrop(right_eye)
             sbs = postprocess_image(left_eye, right_eye, args)
@@ -783,7 +827,7 @@ def bind_single_frame_callback(depth_model, side_model, segment_pts, args):
                 alpha = alpha.to(args.state["device"])
 
             if args.rgbd or args.half_rgbd:
-                left_eye, right_eye = apply_rgbd(x, depth, mapper=args.mapper)
+                left_eye, right_eye = apply_rgbd(x, depth, mapper=args.mapper, depth_detail_boost=getattr(args, "depth_detail_boost", 0.0))
                 out = postprocess_image(left_eye, right_eye, args)
             else:
                 left_eye, right_eye = apply_divergence(depth, x, args, side_model, reset_pts=reset_pts)
@@ -930,7 +974,7 @@ def bind_batch_frame_callback(depth_model, side_model, segment_pts, args):
                 reset_pts = [t in segment_pts for t in pts]
 
                 if args.rgbd or args.half_rgbd:
-                    left_eyes, right_eyes = apply_rgbd(x_srcs, depths, mapper=args.mapper)
+                    left_eyes, right_eyes = apply_rgbd(x_srcs, depths, mapper=args.mapper, depth_detail_boost=getattr(args, "depth_detail_boost", 0.0))
                     left_alphas = right_alphas = None
                 else:
                     left_eyes, right_eyes = apply_divergence(depths, x_srcs, args, side_model, reset_pts=reset_pts)
@@ -2251,6 +2295,12 @@ def create_parser(required_true=True):
     )
     parser.add_argument(
         "--divergence", "-d", type=float, default=2.0, help=("strength of 3D effect. 0-2 is reasonable value")
+    )
+    parser.add_argument(
+        "--depth-detail-boost",
+        type=float,
+        default=0.0,
+        help="local depth relief gain 0-2 (0 = off); amplifies facial-feature-scale depth variation",
     )
     parser.add_argument("--warp-steps", type=int, help=("warp steps for row_flow_v3"))
     parser.add_argument(
