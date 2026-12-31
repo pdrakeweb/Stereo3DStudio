@@ -144,6 +144,7 @@ DEFAULTS = {
     "divergence": 2.2,
     "convergence": 0.45,
     "foreground_scale": 0.0,
+    "depth_detail_boost": 0.0,      # local depth relief gain; 0 = off (previous behaviour)
     "edge_dilation": 1,             # thin, clean edges
     "ipd_offset": 0.0,
     "synthetic_view": "both",
